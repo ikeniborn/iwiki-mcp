@@ -19,7 +19,6 @@ from iwiki_mcp.specifications import (
     UnavailableSpecificationGraphResolver,
     assemble_projection,
     graph_state_fingerprint,
-    projection_context,
 )
 
 
@@ -214,13 +213,9 @@ class _Store:
         self.calls.append(("status", domain))
         return self._status
 
-    def projection_for_lint(self, domain):
+    def read_projection(self, domain):
         self.calls.append(("projection", domain))
-        return self.projection
-
-    def context(self, domain, scenario_id):
-        self.calls.append(("context", domain, scenario_id))
-        return projection_context(self.projection, scenario_id)
+        return self._status, self.projection
 
 
 def test_status_adds_independent_specification_domain_block(tmp_path, monkeypatch):
@@ -392,7 +387,7 @@ def test_lint_projection_failure_is_sanitized_and_keeps_ordinary_fields(
     ordinary = {"wiki_present": True, "pages": 2, "broken": []}
 
     class FailingStore:
-        def status(self, _domain):
+        def read_projection(self, _domain):
             raise RuntimeError("postgresql://user:secret@private.invalid/wiki")
 
     monkeypatch.setattr(server, "_resolved_binding", lambda: binding)
@@ -650,3 +645,133 @@ def test_status_names_a_suppressed_field(hosted_session, monkeypatch):
 
     assert record["specification_mode"]["source"] != "project"
     assert record["suppressed"] == ["specification_mode"]
+
+
+@pytest.mark.parametrize("scenario_count", [1, 4])
+def test_git_lint_reads_projection_and_graph_once(tmp_path, monkeypatch, scenario_count):
+    binding = _binding(tmp_path)
+    projection = _projection()
+    scenarios = tuple(
+        replace(projection.scenarios[0], scenario_id=f"inspect-{index}")
+        for index in range(scenario_count)
+    )
+    bindings = tuple(
+        replace(
+            item,
+            scenario_id=scenario.scenario_id,
+            binding_id="spec:binding:" + sha256(
+                "\0".join((
+                    item.domain, scenario.scenario_id, item.relation, item.phase or "",
+                    item.selector_kind, item.selector,
+                )).encode()
+            ).hexdigest(),
+        )
+        for scenario in scenarios
+        for item in projection.bindings
+    )
+    ready_fingerprint = graph_state_fingerprint({
+        "state": "ready", "revision": "graph-r1", "reason": None,
+    })
+    evidence = tuple(
+        ResolutionAttempt(
+            binding_id=next(
+                item.binding_id for item in bindings if item.scenario_id == scenario.scenario_id
+            ),
+            domain="docs",
+            scenario_id=scenario.scenario_id,
+            state="resolved",
+            targets=("symbol:one",),
+            unresolved_reference=None,
+            graph_revision="graph-r1",
+            graph_state_fingerprint=ready_fingerprint,
+            specification_source_hash=scenario.source_hash,
+            checked_at="2026-08-30T10:00:00Z",
+            reason=None,
+        )
+        for scenario in scenarios
+    )
+    projection = replace(projection, scenarios=scenarios, bindings=bindings, evidence=evidence)
+    store = server._GitSpecificationQueryStore(binding)
+    graph_calls = []
+    loads = []
+
+    def load(domain):
+        loads.append(domain)
+        return projection
+
+    class FailingGraph:
+        def status(self):
+            graph_calls.append(True)
+            raise RuntimeError("graph failed")
+
+    monkeypatch.setattr(store._store, "_load", load)
+    monkeypatch.setattr(server, "_specification_store", lambda _: store)
+    monkeypatch.setattr(server, "_specification_graph_resolver", lambda *_: FailingGraph())
+
+    report = server._specification_lint_report(binding, "docs")
+
+    assert report["state"] == "stale"
+    assert report["scenarios"] == scenario_count
+    assert loads == ["docs"]
+    assert graph_calls == [True]
+    finding_types = [item["type"] for item in report["findings"]]
+    assert finding_types.count("resolution_stale_graph") == scenario_count
+    assert finding_types.count("resolution_not_checked") == scenario_count * 3
+
+
+def test_git_lint_reports_projection_failed_for_invalid_domain(tmp_path):
+    binding = _binding(tmp_path)
+    store = server._GitSpecificationQueryStore(binding)
+
+    status = store.status("../bad")
+    assert status.domain == "invalid"
+    assert status.state == "failed"
+
+    report = server._specification_lint_report(binding, "../bad")
+    assert report["state"] == "failed"
+    assert report["findings"] == [{"type": "projection_failed", "severity": "advisory"}]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_git_lint_skips_graph_without_scenarios(tmp_path, monkeypatch, present):
+    binding = _binding(tmp_path)
+    store = server._GitSpecificationQueryStore(binding)
+    projection = replace(_projection(), scenarios=(), bindings=(), evidence=())
+    monkeypatch.setattr(store._store, "_load", lambda _: projection if present else None)
+    monkeypatch.setattr(server, "_specification_store", lambda _: store)
+
+    def graph(*_):
+        pytest.fail("lint opened a graph without scenarios")
+
+    monkeypatch.setattr(server, "_specification_graph_resolver", graph)
+    report = server._specification_lint_report(binding, "docs")
+
+    assert report["scenarios"] == 0
+    assert report["projection_revision"] == (projection.markdown_revision if present else None)
+    assert bool(report["findings"]) == present
+
+
+def test_git_spec_search_reads_projection_once_per_call(tmp_path, monkeypatch):
+    binding = _binding(tmp_path)
+    store = server._GitSpecificationQueryStore(binding)
+    projection = _projection()
+    loads = []
+
+    def load(domain):
+        loads.append(domain)
+        return projection
+
+    monkeypatch.setattr(store._store, "_load", load)
+    monkeypatch.setattr(server, "_specification_store", lambda _: store)
+    monkeypatch.setattr(server, "_resolved_binding", lambda: binding)
+
+    result = server.wiki_spec_search("status-behavior", limit=100)
+    assert len(result["results"]) == 1
+    assert len(result["results"][0]["bindings"]) == 4
+    assert loads == ["docs"]
+
+    projection = None
+    result = server.wiki_spec_search("status-behavior", limit=100)
+    assert result["results"] == []
+    assert result["domain_states"][0]["state"] == "absent"
+    assert loads == ["docs", "docs"]

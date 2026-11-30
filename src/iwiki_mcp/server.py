@@ -1082,6 +1082,7 @@ def _postgres_code_reader(binding: base.PostgresBinding):
         binding.iwiki_id,
         binding.primary,
         max_snapshot_age_seconds=resolved.value("max_snapshot_age_seconds"),
+        connection_factory=_HOSTED_POOL.connection if _HOSTED_POOL is not None else None,
     )
 
 
@@ -1093,17 +1094,14 @@ class _GitSpecificationQueryStore:
             binding.base, binding.specification_mode
         )
 
-    def search(self, domains, query, limit):
-        return self._store.search(domains, query, limit)
-
     def context(self, domain, scenario_id):
         return self._store.context(domain, scenario_id)
 
     def status(self, domain):
         return self._store.status(domain)
 
-    def projection_for_lint(self, domain):
-        return self._store._load(domain)
+    def read_projection(self, domain):
+        return self._store.read_projection(domain)
 
     def duplicate_locations(self, domain, scenario_id):
         projection = self._store._load(domain)
@@ -1163,17 +1161,14 @@ class _PostgresSpecificationQueryStore:
     def __init__(self, store) -> None:
         self._store = store
 
-    def search(self, domains, query, limit):
-        return self._store.search_specifications(domains, query, limit)
-
     def context(self, domain, scenario_id):
         return self._store.specification_context(domain, scenario_id)
 
     def status(self, domain):
         return self._store.specification_status(domain)
 
-    def projection_for_lint(self, domain):
-        return self._store._specification_projection(domain)
+    def read_projection(self, domain):
+        return self._store.read_specification_projection(domain)
 
     def duplicate_locations(self, domain, scenario_id):
         projection = self._store._specification_projection(domain)
@@ -1318,8 +1313,7 @@ def _specification_lint_report(binding, domain: str) -> dict[str, object]:
     try:
         scoped = replace(binding, specification_mode=mode)
         store = _specification_store(scoped)
-        status = store.status(domain)
-        projection = store.projection_for_lint(domain)
+        status, projection = store.read_projection(domain)
         result.update({
             "state": status.state,
             "projection_revision": status.markdown_revision,
@@ -1344,14 +1338,14 @@ def _specification_lint_report(binding, domain: str) -> dict[str, object]:
             findings.append(_specification_lint_finding(
                 f"projection_{status.state}", mode
             ))
-        resolver = _specification_graph_resolver(scoped, domain)
+        if not projection.scenarios:
+            result["findings"] = findings
+            return result
         service = _specifications.SpecificationService(
-            store, resolver=resolver
+            store, resolver=_specification_graph_resolver(scoped, domain)
         )
-        for scenario in projection.scenarios:
-            context = service.context(domain, scenario.scenario_id)
-            if context is None:
-                continue
+        for context in service.lint_contexts(projection):
+            scenario = context.context.scenario
             evidence = {item.binding_id: item for item in context.context.evidence}
             freshness = dict(context.freshness)
             for specification_binding in context.context.bindings:
@@ -1583,31 +1577,21 @@ def wiki_spec_search(
             ],
             "results": [],
         })
-    stores = {
-        domain: _specification_store(_specification_binding(bind, domain))
+    snapshots = {
+        domain: _specification_store(_specification_binding(bind, domain)).read_projection(domain)
         for domain in enabled
     }
-    if len(set(modes[domain] for domain in enabled)) == 1:
-        store = stores[enabled[0]]
-        scenarios = _specifications.SpecificationService(store).search(
-            enabled, query, limit
-        )
-    else:
-        projections = tuple(
-            projection
-            for domain in enabled
-            for projection in (stores[domain].projection_for_lint(domain),)
-            if projection is not None
-        )
-        scenarios = _specifications.search_projections(
-            projections, query, limit
-        )
+    projections = tuple(
+        projection for _, projection in snapshots.values() if projection is not None
+    )
+    scenarios = _specifications.search_projections(projections, query, limit)
+    bindings_by_scenario = {}
+    for projection in projections:
+        for item in projection.bindings:
+            bindings_by_scenario.setdefault((item.domain, item.scenario_id), []).append(item)
     results = []
     for scenario in scenarios:
-        store = stores[scenario.domain]
-        context = store.context(scenario.domain, scenario.scenario_id)
-        bindings = () if context is None else context.bindings
-        status = store.status(scenario.domain)
+        bindings = bindings_by_scenario.get((scenario.domain, scenario.scenario_id), ())
         results.append({
             "domain": scenario.domain,
             "scenario_id": scenario.scenario_id,
@@ -1632,7 +1616,7 @@ def wiki_spec_search(
                 }
                 for item in bindings
             ],
-            "projection_state": status.state,
+            "projection_state": snapshots[scenario.domain][0].state,
             "mode": modes[scenario.domain],
         })
     return answer({
@@ -1643,7 +1627,7 @@ def wiki_spec_search(
                 "domain": domain,
                 "state": (
                     "disabled" if modes[domain] == "disabled"
-                    else stores[domain].status(domain).state
+                    else snapshots[domain][0].state
                 ),
                 "mode": modes[domain],
             }
@@ -5529,10 +5513,7 @@ def wiki_lint(domain: str | None = None) -> dict:
     valid_targets = [_validate_domain(target) for target in targets if target in readable]
     if postgres:
         store = _postgres_store_for_binding(bind)
-        reports = {
-            target: store.lint_domain(target, readable, now=now)
-            for target in valid_targets
-        }
+        reports = store.lint_domains(valid_targets, readable, now=now)
         for target, report in reports.items():
             report["specifications"] = _specification_lint_report(
                 bind, target

@@ -323,7 +323,7 @@ wheels = [
 
 [[package]]
 name = "iwiki-mcp"
-version = "0.7.337"
+version = "0.7.338"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

@@ -1203,32 +1203,51 @@ class GitSpecificationStore:
         self.replace_projection(projection.with_evidence(tuple(evidence.values())))
 
     def status(self, domain: str) -> ProjectionStatus:
+        status, _ = self.read_projection(domain, tolerate_load_error=True)
+        return status
+
+    def read_projection(
+        self, domain: str, *, tolerate_load_error: bool = False,
+    ) -> tuple[ProjectionStatus, DomainProjection | None]:
+        """Load the projection and derive its status from that same load."""
         if self.mode == "disabled":
             try:
-                return ProjectionStatus(domain=domain, state="disabled")
+                return ProjectionStatus(domain=domain, state="disabled"), None
             except (TypeError, ValueError):
-                return ProjectionStatus(domain="invalid", state="disabled")
+                return ProjectionStatus(domain="invalid", state="disabled"), None
         try:
             override = self._status.get(domain)
             safe_domain = base.validate_domain_identifier(domain)
         except (base.BaseError, TypeError, ValueError):
+            if not tolerate_load_error:
+                raise
             return ProjectionStatus(
                 domain="invalid", state="failed", reason="projection_failed"
-            )
+            ), None
         projection: DomainProjection | None = None
         try:
             projection = self._load(domain)
         except (base.BaseError, OSError, TypeError, ValueError):
+            if not tolerate_load_error:
+                raise
             if override is not None:
                 state, reason = override
                 return ProjectionStatus(
                     domain=safe_domain,
                     state=state,
                     reason=reason,
-                )
+                ), None
             return ProjectionStatus(
                 domain=safe_domain, state="failed", reason="projection_failed"
-            )
+            ), None
+        return self._projection_status(safe_domain, projection, override), projection
+
+    def _projection_status(
+        self,
+        safe_domain: str,
+        projection: DomainProjection | None,
+        override: tuple[ProjectionState, str | None] | None,
+    ) -> ProjectionStatus:
         if override is not None:
             state, reason = override
             return ProjectionStatus(

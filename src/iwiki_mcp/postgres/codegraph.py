@@ -1846,7 +1846,7 @@ class PostgresCodeGraphReader:
         domain: str,
         *,
         max_snapshot_age_seconds: int,
-        connection_factory: Callable[[], psycopg.Connection] | None = None,
+        connection_factory: Callable[[], ContextManager[psycopg.Connection]] | None = None,
         clock: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         self._dsn = dsn
@@ -1864,14 +1864,11 @@ class PostgresCodeGraphReader:
 
     @contextmanager
     def _read(self) -> Iterator[psycopg.Cursor]:
-        connection = self._connection_factory()
-        try:
+        with self._connection_factory() as connection:
             with connection.transaction():
                 with connection.cursor() as cursor:
                     cursor.execute("SET TRANSACTION READ ONLY")
                     yield cursor
-        finally:
-            connection.close()
 
     def _domain_id(self, cursor) -> int:
         cursor.execute(

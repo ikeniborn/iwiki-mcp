@@ -1,13 +1,14 @@
 """Graph-free specification projection, search, context, and freshness helpers."""
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import re
 from types import MappingProxyType
-from typing import Callable, Iterable, Literal, Mapping, Protocol, Sequence
+from typing import Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence
 
 from .engine import frontmatter
 from .engine.specifications import parse_specification_page
@@ -598,6 +599,35 @@ class SpecificationService:
         if context is None:
             return None
         graph_state = self._graph_status()
+        return self._evaluate_context(context, graph_state, graph_state_fingerprint(graph_state))
+
+    def lint_contexts(self, projection: DomainProjection) -> Iterator[FreshScenarioContext]:
+        """Evaluate binding freshness. Lint reports authoring findings separately."""
+        if not projection.scenarios:
+            return
+        bindings = defaultdict(list)
+        for item in projection.bindings:
+            bindings[item.scenario_id].append(item)
+        evidence = defaultdict(list)
+        for item in projection.evidence:
+            evidence[item.scenario_id].append(item)
+        graph_state = self._graph_status()
+        fingerprint = graph_state_fingerprint(graph_state)
+        for scenario in projection.scenarios:
+            context = ScenarioContext(
+                scenario=scenario,
+                bindings=tuple(bindings[scenario.scenario_id]),
+                evidence=tuple(evidence[scenario.scenario_id]),
+                projection_state=projection.state,
+                projection_revision=projection.markdown_revision,
+                findings=(),
+            )
+            yield self._evaluate_context(context, graph_state, fingerprint)
+
+    @staticmethod
+    def _evaluate_context(
+        context: ScenarioContext, graph_state: dict[str, object], fingerprint: str,
+    ) -> FreshScenarioContext:
         return FreshScenarioContext(
             context=context,
             freshness=context_freshness(
@@ -606,7 +636,7 @@ class SpecificationService:
                     graph_state["revision"]
                     if isinstance(graph_state["revision"], str) else None
                 ),
-                current_graph_state_fingerprint=graph_state_fingerprint(graph_state),
+                current_graph_state_fingerprint=fingerprint,
                 graph_ready=graph_state["state"] == "ready",
             ),
             graph_state=MappingProxyType(graph_state),

@@ -45,30 +45,25 @@ class Store:
         }
         self.calls = []
 
-    def search(self, domains, query, limit):
-        from iwiki_mcp.specifications import search_projections
-
-        self.calls.append(("search", domains, query, limit))
-        return search_projections(tuple(self.projections[d] for d in domains), query, limit)
-
     def context(self, domain, scenario_id):
         from iwiki_mcp.specifications import projection_context
 
         self.calls.append(("context", domain, scenario_id))
         return projection_context(self.projections[domain], scenario_id)
 
-    def status(self, domain):
+    def read_projection(self, domain):
         from iwiki_mcp.specification_store import ProjectionStatus
 
-        self.calls.append(("status", domain))
+        self.calls.append(("read_projection", domain))
         projection = self.projections[domain]
-        return ProjectionStatus(
+        status = ProjectionStatus(
             domain=domain,
             state="ready",
             markdown_revision=projection.markdown_revision,
             scenario_count=projection.scenario_count,
             binding_count=projection.binding_count,
         )
+        return status, projection
 
     def record_resolutions(self, attempts):
         self.calls.append(("record_resolutions", len(attempts)))
@@ -133,9 +128,10 @@ def test_search_uses_only_bound_read_scope_and_returns_declared_selectors(bound)
     ]
     assert result["domains"] == ["accounts", "payments"]
     assert all(item["bindings"] for item in result["results"])
-    assert store.calls[0] == (
-        "search", ("accounts", "payments"), "account", 20
-    )
+    assert store.calls == [
+        ("read_projection", "accounts"),
+        ("read_projection", "payments"),
+    ]
 
 
 def test_search_rejects_domain_outside_read_scope_before_storage(bound):
