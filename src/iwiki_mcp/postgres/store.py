@@ -1162,8 +1162,9 @@ class PostgresStore:
         return cursor.fetchall()
 
     def _specification_projection_from_cursor(
-        self, cursor, domain: str, domain_id: int | None = None
-    ) -> DomainProjection:
+        self, cursor, domain: str, domain_id: int | None = None,
+        *, skip_absent: bool = False,
+    ) -> DomainProjection | None:
         if domain_id is None:
             domain_id = self._specification_domain(cursor, domain)
         cursor.execute(
@@ -1272,11 +1273,14 @@ class PostgresStore:
         )
         metadata = cursor.fetchone()
         pages = self._specification_pages(cursor, domain_id)
-        current_revision = semantic_markdown_revision(
+        specification_pages = tuple(
             (slug, markdown, revision)
             for slug, markdown, revision in pages
             if self._specification_page(markdown)
         )
+        if skip_absent and metadata is None and not (specification_pages or scenarios or bindings):
+            return None
+        current_revision = semantic_markdown_revision(specification_pages)
         state = (
             "ready"
             if metadata is not None and metadata[0] == current_revision
@@ -1601,6 +1605,33 @@ class PostgresStore:
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 return self._specification_projection_from_cursor(cursor, domain)
+
+    def read_specification_projection(
+        self, domain: str,
+    ) -> tuple[ProjectionStatus, DomainProjection | None]:
+        """Read status and projection from one consistent database snapshot."""
+        domain = _validate_identifier(domain, "domain")
+        self._require_read(domain)
+        if self._mode_for(domain) == "disabled":
+            return ProjectionStatus(domain=domain, state="disabled"), None
+        # These queries use scalar and JSON fields only. Start the snapshot
+        # before any SQL, including the vector adapter registration in _connect.
+        with self._connection_factory() as connection:
+            with connection.transaction(), connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                projection = self._specification_projection_from_cursor(
+                    cursor, domain, skip_absent=True
+                )
+        if projection is None:
+            return ProjectionStatus(domain=domain, state="absent"), None
+        return ProjectionStatus(
+            domain=domain,
+            state=projection.state,
+            markdown_revision=projection.markdown_revision,
+            scenario_count=projection.scenario_count,
+            binding_count=projection.binding_count,
+            reason=projection.reason,
+        ), projection
 
     def _record_specification_resolution(
         self, cursor, domain_id: int, attempt: ResolutionAttempt
@@ -2312,14 +2343,25 @@ class PostgresStore:
     def lint_domain(
         self, domain: str, visible_domains: list[str], *, now: datetime | None = None,
     ) -> dict:
-        domain = _validate_identifier(domain, "domain")
-        self._require_read(domain)
-        for visible_domain in visible_domains:
-            self._require_read(_validate_identifier(visible_domain, "domain"))
-        visible = {
-            visible_domain: set(self.list_pages(visible_domain))
-            for visible_domain in visible_domains
-        }
+        return self.lint_domains([domain], visible_domains, now=now)[domain]
+
+    def lint_domains(
+        self, domains: list[str], visible_domains: list[str], *, now: datetime | None = None,
+    ) -> dict[str, dict]:
+        targets = [_validate_identifier(domain, "domain") for domain in domains]
+        if not targets:
+            return {}
+        visible_names = list(dict.fromkeys(
+            _validate_identifier(domain, "domain") for domain in visible_domains
+        ))
+        for domain in (*targets, *visible_names):
+            self._require_read(domain)
+        visible = {domain: set(self.list_pages(domain)) for domain in visible_names}
+        return {domain: self._lint_domain(domain, visible, now) for domain in targets}
+
+    def _lint_domain(
+        self, domain: str, visible: dict[str, set[str]], now: datetime | None,
+    ) -> dict:
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(

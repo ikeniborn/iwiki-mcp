@@ -123,14 +123,17 @@ class FakeStore:
     def index_domain(self, domain):
         return {"domain": domain, "indexed_chunks": 1, "reused": 1, "embedded": 0}
 
-    def lint_domain(self, domain, visible_domains, *, now=None):
-        return {"domain": domain, "visible_domains": visible_domains, "broken": []}
+    def lint_domains(self, domains, visible_domains, *, now=None):
+        return {
+            domain: {"domain": domain, "visible_domains": visible_domains, "broken": []}
+            for domain in domains
+        }
 
     def specification_status(self, domain):
         return ProjectionStatus(domain=domain, state="absent")
 
-    def _specification_projection(self, _domain):
-        return None
+    def read_specification_projection(self, domain):
+        return self.specification_status(domain), None
 
 
 @pytest.fixture

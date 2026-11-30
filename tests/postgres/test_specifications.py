@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from types import SimpleNamespace
 import pytest
@@ -877,10 +877,9 @@ def test_git_and_postgres_complete_specification_outputs_have_golden_parity(
         postgres.specification_status("docs")
     ) == normalize_status(git.status("docs"))
 
-    binding = SimpleNamespace(
+    binding = server.base.Binding(
         base=str(git_base),
-        specification_mode="optional",
-        primary="docs",
+        read=("docs",), write=("docs",), primary="docs",
         project_dir=str(tmp_path / "project"),
     )
     resolver = UnavailableSpecificationGraphResolver("not_configured")
@@ -1458,3 +1457,215 @@ def test_source_change_concurrency_never_persists_obsolete_resolution(
     assert after.scenario.source_hash == projection.scenarios[0].source_hash
     assert after.scenario.source_hash != attempt.specification_source_hash
     assert after.evidence == ()
+
+
+@pytest.mark.postgres_integration
+def test_postgres_multidomain_lint_lists_each_visible_domain_once(store_factory, monkeypatch):
+    store = store_factory()
+    store.create_domain("shared")
+    binding = SimpleNamespace(
+        read=("docs", "shared"), primary="docs", specification_mode="optional",
+        project_dir="/not-used",
+    )
+    monkeypatch.setattr(server, "_is_postgres", lambda _: True)
+    monkeypatch.setattr(server, "_resolved_binding", lambda: binding)
+    monkeypatch.setattr(server, "_postgres_store_for_binding", lambda _: store)
+
+    list_pages = store.list_pages
+    listed = []
+
+    def count_pages(domain):
+        listed.append(domain)
+        return list_pages(domain)
+
+    monkeypatch.setattr(store, "list_pages", count_pages)
+    result = server.wiki_lint()
+
+    assert result["domains"] == ["docs", "shared"]
+    assert listed == ["docs", "shared"]
+
+
+@pytest.mark.postgres_integration
+def test_postgres_lint_reads_one_projection_and_preserves_absence(
+    store_factory, monkeypatch, tmp_path,
+):
+    store = store_factory()
+    store.create_domain("shared")
+    store.write_page("docs", "first", _specification_markdown("first-id"))
+    store.write_page("docs", "second", _specification_markdown("second-id"))
+    first_context = store.specification_context("docs", "first-id")
+    assert first_context is not None
+    first_binding = first_context.bindings[0]
+    store.record_specification_resolution(
+        ResolutionAttempt(
+            binding_id=first_binding.binding_id,
+            domain="docs",
+            scenario_id="first-id",
+            state="resolved",
+            targets=("symbol:one",),
+            unresolved_reference=None,
+            graph_revision="graph-r1",
+            graph_state_fingerprint=graph_state_fingerprint({
+                "state": "ready", "revision": "graph-r1", "reason": None,
+            }),
+            specification_source_hash=first_context.scenario.source_hash,
+            checked_at="2026-08-30T10:00:00Z",
+            reason=None,
+        )
+    )
+    binding = server.base.Binding(
+        base=str(tmp_path), read=("docs", "shared"), write=("docs", "shared"),
+        primary="docs", project_dir=str(tmp_path),
+    )
+    scans = []
+    graph_calls = []
+    read_pages = store._specification_pages
+
+    def count_pages(cursor, domain_id):
+        scans.append(domain_id)
+        return read_pages(cursor, domain_id)
+
+    class FailingGraph:
+        def status(self):
+            graph_calls.append(True)
+            raise RuntimeError("graph failed")
+
+    monkeypatch.setattr(store, "_specification_pages", count_pages)
+    monkeypatch.setattr(server, "_resolved_binding", lambda: binding)
+    monkeypatch.setattr(
+        server, "_specification_store",
+        lambda _: server._PostgresSpecificationQueryStore(store),
+    )
+    monkeypatch.setattr(server, "_postgres_code_reader", lambda _: FailingGraph())
+    monkeypatch.setattr(server, "_is_postgres", lambda _: True)
+
+    report = server._specification_lint_report(binding, "docs")
+    assert report["state"] == "ready"
+    assert report["scenarios"] == 2
+    assert [item["type"] for item in report["findings"]] == [
+        "resolution_stale_graph",
+        "resolution_not_checked",
+        "resolution_not_checked",
+        "resolution_not_checked",
+    ]
+    assert graph_calls == [True]
+    assert len(scans) == 1
+
+    binding = replace(binding, primary="shared")
+    assert server._specification_lint_report(binding, "docs") == report
+    empty = server._specification_lint_report(binding, "shared")
+    assert empty["state"] == "absent"
+    assert empty["projection_revision"] is None
+    assert graph_calls == [True]
+    assert len(scans) == 3
+
+    without_scenarios = _specification_markdown().split("```iwiki-gwt", 1)[0]
+    store.write_page("shared", "authoring-only", without_scenarios)
+    authoring_only = server._specification_lint_report(binding, "shared")
+    assert authoring_only["state"] == "ready"
+    assert authoring_only["scenarios"] == 0
+    assert [item["type"] for item in authoring_only["findings"]] == ["missing_scenario"]
+    assert graph_calls == [True]
+
+    scans.clear()
+    search = server.wiki_spec_search("behavior", limit=100)
+    assert [item["scenario_id"] for item in search["results"]] == ["first-id", "second-id"]
+    assert len(scans) == 2
+
+    store.write_page("docs", "third", _specification_markdown("third-id"))
+    assert server._specification_lint_report(binding, "docs")["scenarios"] == 3
+
+
+@pytest.mark.postgres_integration
+def test_hosted_code_reader_borrows_and_returns_pool_connection(store_factory, monkeypatch):
+    from psycopg_pool import ConnectionPool
+
+    store = store_factory()
+    binding = SimpleNamespace(
+        iwiki_id=store.iwiki_id, primary="docs", connection_dsn=lambda: store._dsn,
+    )
+    monkeypatch.setattr(
+        server, "_resolve_binding_policy", lambda *_: SimpleNamespace(value=lambda _: 0),
+    )
+    with ConnectionPool(store._dsn, min_size=1, max_size=1) as pool:
+        monkeypatch.setattr(server, "_HOSTED_POOL", pool)
+        reader = server._postgres_code_reader(binding)
+        assert reader.status()["state"] == "missing"
+        assert reader.status()["state"] == "missing"
+        stats = pool.get_stats()
+        assert stats.get("requests_num", 0) == 2
+        assert stats["pool_available"] == 1
+
+
+@pytest.mark.postgres_integration
+def test_postgres_specification_lint_hashes_changed_markdown_once(
+    pg_ready_graph, monkeypatch, tmp_path,
+):
+    from iwiki_mcp.postgres import codegraph
+
+    graph = pg_ready_graph
+    store = PostgresStore(graph.admin_dsn, graph.iwiki_id, _cfg(), embedder=_embed)
+    for slug in ("first", "second"):
+        store.write_page("docs", slug, _specification_markdown(f"{slug}-id"))
+    binding = server.base.Binding(
+        base=str(tmp_path), read=("docs", "private"), write=("docs", "private"),
+        primary="docs", project_dir=str(tmp_path),
+    )
+    reader = graph.reader(now=graph.ready_at())
+    graph_status = reader.status
+    markdown_revision = codegraph._current_markdown_revision
+    status_reads = []
+    hashes = []
+
+    def count_status():
+        status = graph_status()
+        status_reads.append(status)
+        return status
+
+    def count_hash(*args):
+        hashes.append(True)
+        return markdown_revision(*args)
+
+    monkeypatch.setattr(reader, "status", count_status)
+    monkeypatch.setattr(codegraph, "_current_markdown_revision", count_hash)
+    monkeypatch.setattr(server, "_is_postgres", lambda _: True)
+    monkeypatch.setattr(server, "_postgres_code_reader", lambda _: reader)
+    monkeypatch.setattr(
+        server, "_specification_store",
+        lambda _: server._PostgresSpecificationQueryStore(store),
+    )
+
+    report = server._specification_lint_report(binding, "docs")
+    assert report["scenarios"] == 2
+    assert len(status_reads) == 1
+    assert status_reads[0]["wiki_links_stale"] is True
+    assert hashes == [True]
+
+    secondary = server._specification_lint_report(replace(binding, primary="private"), "docs")
+    assert secondary == report
+    assert len(status_reads) == 1
+    assert hashes == [True]
+
+
+@pytest.mark.postgres_integration
+def test_postgres_projection_read_keeps_snapshot_across_concurrent_commit(
+    store_factory, monkeypatch,
+):
+    reader = store_factory()
+    writer = PostgresStore(reader._dsn, reader.iwiki_id, _cfg(), embedder=_embed)
+    writer.write_page("docs", "first", _specification_markdown("first-id"))
+    read_pages = reader._specification_pages
+
+    def read_after_commit(cursor, domain_id):
+        writer.write_page("docs", "second", _specification_markdown("second-id"))
+        return read_pages(cursor, domain_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "_specification_pages", read_after_commit)
+        status, projection = reader.read_specification_projection("docs")
+
+    assert status.state == "ready"
+    assert [item.scenario_id for item in projection.scenarios] == ["first-id"]
+    status, projection = reader.read_specification_projection("docs")
+    assert status.state == "ready"
+    assert [item.scenario_id for item in projection.scenarios] == ["first-id", "second-id"]
