@@ -267,7 +267,7 @@ def code_graph_adapter_factories(
                 "tree-sitter:" + _distribution_version("tree-sitter"),
                 _BASH_PARSER_VERSION,
             )),
-            adapter_version="bash-adapter-v1",
+            adapter_version="bash-adapter-v2",
         ),
     }
 

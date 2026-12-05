@@ -26,7 +26,7 @@ def test_identity_and_module_record():
     assert (adapter.language, adapter.prefix, adapter.extensions) == (
         "bash", "sh", (".sh",)
     )
-    assert adapter.adapter_version == "bash-adapter-v1"
+    assert adapter.adapter_version == "bash-adapter-v2"
     assert parsed.file.language == "bash"
     assert parsed.file.module_key == "scripts/lib.sh"
     assert parsed.file.module_local_name == "lib"
@@ -68,6 +68,10 @@ def test_duplicate_functions_keep_occurrence_symbols_and_declarations():
     repeated = adapter.parse_file(source, "scripts/lib.sh")
 
     assert [symbol.local_name for symbol in parsed.symbols] == ["run", "run"]
+    assert [symbol.signature for symbol in parsed.symbols] == [
+        f"occurrence:{symbol.start_byte}" for symbol in parsed.symbols
+    ]
+    assert all(symbol.signature_casefold is None for symbol in parsed.symbols)
     symbol_ids = [symbol.symbol_id for symbol in parsed.symbols]
     assert len(set(symbol_ids)) == 2
     assert symbol_ids == [symbol.symbol_id for symbol in repeated.symbols]

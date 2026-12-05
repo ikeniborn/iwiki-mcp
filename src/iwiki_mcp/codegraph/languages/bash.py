@@ -70,7 +70,7 @@ class BashAdapter:
     language = "bash"
     prefix = "sh"
     extensions = (".sh",)
-    adapter_version = "bash-adapter-v1"
+    adapter_version = "bash-adapter-v2"
 
     def __init__(
         self,
@@ -186,6 +186,7 @@ class BashAdapter:
                 "" if counts[qualified_name] == 1
                 else f"occurrence:{node.start_byte}"
             )
+            signature = normalized_signature or None
             own_source = source[node.start_byte:node.end_byte]
             symbol = SymbolRecord(
                 symbol_id=symbol_id(
@@ -205,8 +206,8 @@ class BashAdapter:
                 end_line=node.end_point[0] + 1,
                 start_byte=node.start_byte,
                 end_byte=node.end_byte,
-                signature=None,
-                signature_casefold=None,
+                signature=signature,
+                signature_casefold=compact_casefold(signature),
                 visibility=None,
                 content_hash=hashlib.sha256(own_source).hexdigest(),
                 metadata_json=json.dumps(

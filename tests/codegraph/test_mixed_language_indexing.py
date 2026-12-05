@@ -657,3 +657,70 @@ def test_bash_static_indexing_never_persists_source_or_command_arguments(tmp_pat
     ]
     assert {"touch", "printf"} <= set(calls)
     assert {"touch", "printf", "eval", "danger"} == set(calls)
+
+
+def test_bash_duplicate_functions_pass_staging_validation_and_keep_ambiguous_calls(
+    tmp_path,
+):
+    project_dir = tmp_path / "project"
+    (project_dir / "scripts").mkdir(parents=True)
+    source = (
+        b"_reload() { :; }\n"
+        b"if true; then\n"
+        b"  _reload() { :; }\n"
+        b"fi\n"
+        b"run() { _reload; }\n"
+    )
+    (project_dir / "scripts" / "ci_deploy.sh").write_bytes(source)
+    indexer = _build_indexer(tmp_path / "cache", project_dir, languages=("bash",))
+
+    built = indexer.build(force=True)
+    assert built["state"] == "ready"
+
+    tables = indexer.build_rows().tables
+    reloads = [
+        row for row in tables["symbols"]
+        if row["local_name"] == "_reload"
+    ]
+    run_symbol = next(
+        row for row in tables["symbols"]
+        if row["local_name"] == "run"
+    )
+    assert len(reloads) == 2
+    assert len({row["symbol_id"] for row in reloads}) == 2
+    assert [row["signature"] for row in reloads] == [
+        f"occurrence:{row['start_byte']}" for row in reloads
+    ]
+    assert all(row["signature_casefold"] is None for row in reloads)
+    assert run_symbol["signature"] is None
+
+    reload_calls = [
+        row for row in tables["relations"]
+        if row["relation_type"] == "CALLS"
+        and row["source_symbol_id"] == run_symbol["symbol_id"]
+        and row["target_symbol_id"] is not None
+    ]
+    assert len(reload_calls) == 2
+    assert {row["resolution_state"] for row in reload_calls} == {"ambiguous"}
+    assert {row["target_symbol_id"] for row in reload_calls} == {
+        row["symbol_id"] for row in reloads
+    }
+
+    with indexer.store.read_lease() as connection:
+        search_results = CodeGraphQuery(_DOMAIN).search(
+            connection,
+            validate_search_request("_reload", configured_languages=("bash",)),
+        )
+        ctx = context_module.CodeGraphContext(_DOMAIN, None, 1_000_000).context(
+            connection,
+            context_module.validate_context_request(
+                [run_symbol["symbol_id"]], depth=1
+            ),
+        )
+    assert {item.entity_id for item in search_results} == {
+        row["symbol_id"] for row in reloads
+    }
+    assert len([
+        row for row in ctx["relations"]
+        if row["relation_type"] == "CALLS" and row["resolution_state"] == "ambiguous"
+    ]) == 2

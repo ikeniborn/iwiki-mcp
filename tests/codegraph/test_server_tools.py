@@ -88,7 +88,7 @@ def test_bash_adapter_factory_matches_bash_adapter_contract():
     factory = application_module.code_graph_adapter_factories("domain")["bash"]
 
     assert factory.extensions == (".sh",)
-    assert factory.adapter_version == "bash-adapter-v1"
+    assert factory.adapter_version == "bash-adapter-v2"
     assert factory.parser_version == f"tree-sitter-bash:{version('tree-sitter-bash')}"
     assert f"tree-sitter:{version('tree-sitter')}" in factory.grammar_version
     assert (
