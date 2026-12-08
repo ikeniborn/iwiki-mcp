@@ -554,6 +554,7 @@ def test_resume_http_requires_selected_session_and_returns_stable_receipts(
         assert other.call("wiki_code_publish_inspect", args)["error"] == "binding_not_selected"
         guarded = {**args, "require_session_binding": True}
         assert other.call("wiki_code_publish_finalize", guarded)["error"] == "binding_not_selected"
+        assert other.call("wiki_code_publish_abort", guarded)["error"] == "binding_not_selected"
         other.call("wiki_bind", {"primary": "docs"})
         assert other.call("wiki_code_publish_inspect", args)["error"] == "unauthorized"
 

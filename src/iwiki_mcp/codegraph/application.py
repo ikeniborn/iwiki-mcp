@@ -41,6 +41,7 @@ from .publication import (
     SnapshotPublisher,
     iter_snapshot_batches,
     quota_resource,
+    safe_publication_failure_code,
 )
 from .query import validate_search_request
 from .store import _is_canonical_revision
@@ -1038,3 +1039,62 @@ def forget_resume_project(project_dir, *, environ=None):
         source.base, source.project_dir, source.primary, endpoint, forget=True,
     ) as pin:
         return {"state": "forgotten", "outcome_unknown": pin.forget()}
+
+
+def abort_resume_project(project_dir, *, environ=None) -> dict[str, object]:
+    """Abort the pinned remote upload to release staged bytes, then clear local state."""
+    env = os.environ if environ is None else environ
+    source, endpoint = _resume_context(project_dir, env)
+    if not env.get(TOKEN_ENV):
+        raise CodeGraphResumeError("invalid_config")
+    with Checkpoint.open(source.base, source.project_dir, source.primary, endpoint) as pin:
+        if pin.record is None:
+            return {"state": "absent", "aborted": False, "outcome_unknown": False}
+        pin.verify_credential(env[TOKEN_ENV])
+        if pin.record["state"] == "ready":
+            revision = pin.record["revision"]
+            pin.forget()
+            return {
+                "state": "ready",
+                "snapshot_revision": revision,
+                "aborted": False,
+                "outcome_unknown": False,
+            }
+        if "session" not in pin.record:
+            return {
+                "state": "forgotten",
+                "aborted": False,
+                "outcome_unknown": pin.forget(),
+            }
+        publisher = McpSnapshotPublisher(
+            RemoteMcpTransport(environ=env, primary=source.primary, verify_binding=True)
+        )
+        resume.require_response(publisher.check_abort_resume_support())
+        session = PublicationSession(**pin.record["session"])
+        reply = publisher.abort(session)
+        if not isinstance(reply, dict):
+            raise CodeGraphResumeError("resume_failed")
+        if reply.get("error") == "session_expired":
+            pin.forget()
+            return {
+                "state": "expired",
+                "aborted": False,
+                "outcome_unknown": True,
+            }
+        resume.require_response(reply)
+        if reply.get("state") == "aborted":
+            pin.forget()
+            return {"state": "aborted", "aborted": True, "outcome_unknown": False}
+        if _activated_despite_the_failure(reply):
+            revision = str(reply["snapshot_revision"])
+            pin.forget()
+            return {
+                "state": "ready",
+                "snapshot_revision": revision,
+                "aborted": False,
+                "outcome_unknown": False,
+            }
+        raise CodeGraphResumeError(
+            "resume_failed",
+            detail_code=safe_publication_failure_code(reply),
+        )

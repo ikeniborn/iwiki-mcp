@@ -620,81 +620,98 @@ class PostgresCodeGraphStore:
             "max_batch_rows": max_batch_rows, "max_batch_bytes": max_batch_bytes,
             "generated_session_id": session_id, "generated_snapshot_id": snapshot_id,
         }
-        with self._publication_transaction("begin", claims) as (cursor, domain_id):
-            now = self._database_now(cursor)
-            expires = now + datetime.timedelta(seconds=self._session_ttl_seconds)
-            if recovery_deadline is not None:
-                if recovery_deadline <= now.timestamp():
-                    raise _AttemptExpired
-                if recovery_deadline > now.timestamp() + _RECOVERY_SECONDS:
-                    raise _InvalidRecoveryDeadline
-                deadline = datetime.datetime.fromtimestamp(recovery_deadline, datetime.timezone.utc)
-                expires = min(deadline, expires)
-            self._domain_state(cursor, domain_id)
-            generation = self._markdown_generation(cursor, domain_id)
-            base_revision = self._active_revision(cursor, domain_id)
-            if deadline is not None:
-                digest = canonical_sha256(header_payload(header), prefix=True)
-                cursor.execute(
-                    "INSERT INTO iwiki.code_graph_publication_attempts "
-                    "(iwiki_id, domain_id, owner_id, attempt_key, session_id, recovery_deadline, "
-                    "header_digest, graph_payload_revision, cursor_key, max_batch_rows, "
-                    "max_batch_bytes, initial_lease, base_snapshot_revision, base_markdown_token) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                    "ON CONFLICT DO NOTHING",
-                    (self.iwiki_id, domain_id, self.owner_id, attempt_key, session_id, deadline,
-                     digest, header.graph_payload_revision, secrets.token_hex(32),
-                     max_batch_rows, max_batch_bytes, expires, base_revision, generation),
-                )
-                if not cursor.rowcount:
-                    return self._repeat_begin(
-                        cursor, domain_id, attempt_key, digest, deadline, self._database_now(cursor)
+        try:
+            with self._publication_transaction("begin", claims) as (cursor, domain_id):
+                now = self._database_now(cursor)
+                expires = now + datetime.timedelta(seconds=self._session_ttl_seconds)
+                if recovery_deadline is not None:
+                    if recovery_deadline <= now.timestamp():
+                        raise _AttemptExpired
+                    if recovery_deadline > now.timestamp() + _RECOVERY_SECONDS:
+                        raise _InvalidRecoveryDeadline
+                    deadline = datetime.datetime.fromtimestamp(
+                        recovery_deadline, datetime.timezone.utc
                     )
-            cursor.execute(
-                "INSERT INTO iwiki.code_graph_snapshots "
-                "(iwiki_id, domain_id, snapshot_id, state, header, "
-                "graph_payload_revision, markdown_revision, "
-                "markdown_generation, counts, created_at) "
-                "VALUES (%s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s)",
-                (
-                    self.iwiki_id,
-                    domain_id,
-                    snapshot_id,
-                    Jsonb(header_payload(header)),
-                    header.graph_payload_revision,
-                    f"generation:{generation}",
-                    generation,
-                    Jsonb(dict(header.expected_counts)),
-                    now,
-                ),
-            )
-            cursor.execute(
-                "INSERT INTO iwiki.code_graph_publication_sessions "
-                "(iwiki_id, domain_id, session_id, snapshot_id, owner_id, "
-                "state, lease_expires_at, base_snapshot_revision, "
-                "captured_markdown_generation, created_at, updated_at, recovery_deadline) "
-                "VALUES (%s, %s, %s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s)",
-                (
-                    self.iwiki_id,
-                    domain_id,
-                    session_id,
-                    snapshot_id,
-                    self.owner_id,
-                    expires,
-                    base_revision,
-                    generation,
-                    now,
-                    now,
-                    deadline,
-                ),
-            )
-            cursor.execute(
-                "SELECT lease_expires_at FROM iwiki.code_graph_publication_sessions "
-                "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s",
-                (self.iwiki_id, domain_id, session_id),
-            )
-            expires = cursor.fetchone()[0]
-            self._check_commit_deadline(cursor, deadline, expires)
+                    expires = min(deadline, expires)
+                self._domain_state(cursor, domain_id)
+                generation = self._markdown_generation(cursor, domain_id)
+                base_revision = self._active_revision(cursor, domain_id)
+                if deadline is not None:
+                    digest = canonical_sha256(header_payload(header), prefix=True)
+                    cursor.execute(
+                        "INSERT INTO iwiki.code_graph_publication_attempts "
+                        "(iwiki_id, domain_id, owner_id, attempt_key, session_id, "
+                        "recovery_deadline, header_digest, graph_payload_revision, cursor_key, "
+                        "max_batch_rows, max_batch_bytes, initial_lease, base_snapshot_revision, "
+                        "base_markdown_token) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "ON CONFLICT DO NOTHING",
+                        (
+                            self.iwiki_id, domain_id, self.owner_id, attempt_key, session_id,
+                            deadline, digest, header.graph_payload_revision, secrets.token_hex(32),
+                            max_batch_rows, max_batch_bytes, expires, base_revision, generation,
+                        ),
+                    )
+                    if not cursor.rowcount:
+                        return self._repeat_begin(
+                            cursor,
+                            domain_id,
+                            attempt_key,
+                            digest,
+                            deadline,
+                            self._database_now(cursor),
+                        )
+                cursor.execute(
+                    "INSERT INTO iwiki.code_graph_snapshots "
+                    "(iwiki_id, domain_id, snapshot_id, state, header, "
+                    "graph_payload_revision, markdown_revision, "
+                    "markdown_generation, counts, created_at) "
+                    "VALUES (%s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s)",
+                    (
+                        self.iwiki_id,
+                        domain_id,
+                        snapshot_id,
+                        Jsonb(header_payload(header)),
+                        header.graph_payload_revision,
+                        f"generation:{generation}",
+                        generation,
+                        Jsonb(dict(header.expected_counts)),
+                        now,
+                    ),
+                )
+                cursor.execute(
+                    "INSERT INTO iwiki.code_graph_publication_sessions "
+                    "(iwiki_id, domain_id, session_id, snapshot_id, owner_id, "
+                    "state, lease_expires_at, base_snapshot_revision, "
+                    "captured_markdown_generation, created_at, updated_at, recovery_deadline) "
+                    "VALUES (%s, %s, %s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s)",
+                    (
+                        self.iwiki_id,
+                        domain_id,
+                        session_id,
+                        snapshot_id,
+                        self.owner_id,
+                        expires,
+                        base_revision,
+                        generation,
+                        now,
+                        now,
+                        deadline,
+                    ),
+                )
+                cursor.execute(
+                    "SELECT lease_expires_at FROM iwiki.code_graph_publication_sessions "
+                    "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s",
+                    (self.iwiki_id, domain_id, session_id),
+                )
+                expires = cursor.fetchone()[0]
+                self._check_commit_deadline(cursor, deadline, expires)
+        except psycopg.Error as error:
+            if error.sqlstate == "IQ001":
+                LOGGER.warning(
+                    "code_graph_quota_refused operation=begin resource=sessions"
+                )
+            raise
         self._schedule_local_cleanup()
         return PublicationSession(
             session_id=session_id,
@@ -821,11 +838,57 @@ class PostgresCodeGraphStore:
                 type(exc).__name__,
             )
 
+    def _reclaim_expired_staging_on_quota(self) -> int:
+        """Reclaim only past-retention expired staging rows for this domain."""
+        try:
+            with self._transaction() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                cursor.execute(
+                    "SELECT set_config('lock_timeout', %s, true)",
+                    (f"{self._lock_timeout_ms}ms",),
+                )
+                domain_id = self._domain_id(cursor)
+                return int(self._cleanup_staging(cursor, domain_id))
+        except Exception:
+            return 0
+
     @_report_publication_error
     def publish_batch(
         self, session: PublicationSession, batch: SnapshotBatch
     ) -> dict[str, object]:
         """Accept one idempotent batch under owner, state, and lease checks."""
+        try:
+            return self._publish_batch_once(session, batch)
+        except psycopg.Error as error:
+            if error.sqlstate != "IQ002":
+                raise
+            reclaimed = self._reclaim_expired_staging_on_quota()
+            if reclaimed <= 0:
+                LOGGER.warning(
+                    "code_graph_quota_refused operation=batch "
+                    "resource=staged_bytes batch_bytes=%d",
+                    batch.byte_count,
+                )
+                raise
+            LOGGER.info(
+                "code_graph_quota_reclaimed operation=batch "
+                "reclaimed_sessions=%d",
+                reclaimed,
+            )
+        try:
+            return self._publish_batch_once(session, batch)
+        except psycopg.Error as error:
+            if error.sqlstate == "IQ002":
+                LOGGER.warning(
+                    "code_graph_quota_refused operation=batch "
+                    "resource=staged_bytes batch_bytes=%d",
+                    batch.byte_count,
+                )
+            raise
+
+    def _publish_batch_once(
+        self, session: PublicationSession, batch: SnapshotBatch
+    ) -> dict[str, object]:
         claims = {
             "session_id": session.session_id, "kind": batch.kind, "ordinal": batch.ordinal,
             "payload_hash": batch.payload_hash, "row_count": batch.row_count,
@@ -1030,6 +1093,10 @@ class PostgresCodeGraphStore:
         with self._publication_transaction("abort", claims) as (cursor, domain_id):
             now = self._database_now(cursor)
             record = self._load_session(cursor, domain_id, session.session_id)
+            if record is None:
+                return self._finalize_attempt(
+                    cursor, domain_id, session.session_id, now
+                )
             rejection = self._session_access(record)
             if rejection is not None:
                 return rejection

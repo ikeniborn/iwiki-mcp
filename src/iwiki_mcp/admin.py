@@ -40,6 +40,11 @@ from .postgres.migrations import (
     run_migrations,
 )
 from .postgres.policy import resolve_policy
+from .postgres.publication_admin import (
+    cleanup_publication_staging_admin,
+    inspect_publication_status,
+    sync_publication_policy,
+)
 from .postgres.store import (
     PostgresStore,
     _validate_identifier,
@@ -51,7 +56,7 @@ from .postgres.store import (
 
 _embed = embed_texts
 _ADMIN_COMMANDS = {
-    "base", "code", "domain", "token", "principal", "schema", "serve"
+    "base", "code", "domain", "token", "principal", "publication", "schema", "serve"
 }
 _DOMAIN_MARKER = ".iwiki-domain"
 
@@ -81,6 +86,7 @@ def _add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--forget-resume", action="store_true")
+    mode.add_argument("--abort-resume", action="store_true")
 
 
 def _build_code_publish_parser() -> argparse.ArgumentParser:
@@ -182,6 +188,27 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config(principal_inspect)
     principal_inspect.add_argument("--principal", required=True)
     principal_inspect.add_argument("--json", action="store_true")
+
+    publication = commands.add_parser("publication")
+    publication_commands = publication.add_subparsers(
+        dest="publication_command", required=True, parser_class=_StrictArgumentParser
+    )
+    publication_status = publication_commands.add_parser("status")
+    _add_config(publication_status)
+    publication_status.add_argument("--iwiki")
+    publication_status.add_argument("--json", action="store_true")
+    publication_cleanup = publication_commands.add_parser("cleanup")
+    _add_config(publication_cleanup)
+    publication_cleanup.add_argument("--iwiki")
+    publication_cleanup.add_argument("--domain")
+    publication_cleanup.add_argument("--include-retained", action="store_true")
+    publication_cleanup.add_argument("--dry-run", action="store_true")
+    publication_cleanup.add_argument("--limit", type=int)
+    publication_cleanup.add_argument("--json", action="store_true")
+    publication_sync = publication_commands.add_parser("sync-policy")
+    _add_config(publication_sync)
+    publication_sync.add_argument("--dry-run", action="store_true")
+    publication_sync.add_argument("--json", action="store_true")
 
     schema = commands.add_parser("schema")
     schema_commands = schema.add_subparsers(
@@ -500,6 +527,36 @@ def _run_code_publish(
                 print("Local recovery state cleared." + (
                     " The remote outcome may still be unknown." if result["outcome_unknown"] else ""
                 ), file=out)
+            return 0
+        if args.abort_resume:
+            result = _codegraph_application.abort_resume_project(args.project, environ=env)
+            if args.json:
+                _write_code_json(out, result)
+            else:
+                state = result["state"]
+                if state == "aborted":
+                    print("Remote upload aborted and local recovery state cleared.", file=out)
+                elif state == "ready":
+                    print(
+                        "Remote upload already activated "
+                        f"(revision={result['snapshot_revision']}); "
+                        "local recovery state cleared.",
+                        file=out,
+                    )
+                elif state == "expired":
+                    print(
+                        "Remote session already expired and cleaned; "
+                        "local recovery state cleared.",
+                        file=out,
+                    )
+                elif state == "absent":
+                    print("No local recovery state found.", file=out)
+                else:
+                    print(
+                        "Local recovery state cleared. "
+                        "The remote outcome may still be unknown.",
+                        file=out,
+                    )
             return 0
         publish = (
             _codegraph_application.resume_project if args.resume
@@ -1034,6 +1091,31 @@ def _dispatch(args, service: AdminService):
             return {"issuer": args.issuer, "publisher": args.publisher}
         if args.principal_command == "inspect":
             return service.inspect_principal(args.principal)
+    if args.command == "publication":
+        if args.publication_command == "status":
+            return inspect_publication_status(
+                service.dsn,
+                settings=service.config.code_graph,
+                iwiki_id=args.iwiki,
+            )
+        if args.publication_command == "cleanup":
+            return cleanup_publication_staging_admin(
+                service.dsn,
+                settings=service.config.code_graph,
+                iwiki_id=args.iwiki,
+                domain=args.domain,
+                include_retained=args.include_retained,
+                dry_run=args.dry_run,
+                limit=args.limit,
+                lock_timeout_ms=service.config.server.lock_timeout_ms,
+            )
+        if args.publication_command == "sync-policy":
+            return sync_publication_policy(
+                service.dsn,
+                service.config.code_graph,
+                dry_run=args.dry_run,
+                lock_timeout_ms=service.config.server.lock_timeout_ms,
+            )
     if args.command == "schema" and args.schema_command == "rollback-v11-compat":
         from .postgres.migrations import rollback_v11_compatibility
 
@@ -1098,7 +1180,7 @@ def run(
         service = _service(
             _config_path(args, env),
             env,
-            migrate=not dry_run and args.command != "schema",
+            migrate=not dry_run and args.command not in {"schema", "publication"},
         )
         result = _dispatch(args, service)
     except psycopg.Error:
