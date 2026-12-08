@@ -181,3 +181,65 @@ def test_resume_cli_retries_a_quota_refused_batch_on_the_original_session(
         assert conn.execute(
             "SELECT session_id,state FROM iwiki.code_graph_publication_sessions"
         ).fetchall() == [(session_id, "ready")]
+
+
+def test_abort_resume_through_hosted_mcp_releases_expired_upload_quota(
+    live_target, hosted_runtime, clean_postgres, tmp_path, monkeypatch,
+):
+    from dataclasses import replace
+    from io import StringIO
+    import psycopg
+    from iwiki_mcp import admin
+    from iwiki_mcp.postgres.publication_roles import provision_publication_pair
+
+    project = create_sqlite_project(tmp_path)
+    _configure_mcp_project(project)
+    resume_args = ["code", "publish", "--project", str(project), "--resume", "--json"]
+    abort_args = ["code", "publish", "--project", str(project), "--abort-resume", "--json"]
+    original = server._HOSTED_CODE_GRAPH
+
+    def install(settings):
+        provision_publication_pair(
+            clean_postgres, hosted_runtime.runtime.config.storage.user,
+            os.environ["IWIKI_PUBLICATION_DB_USER"], settings.publication_limits,
+            settings=settings,
+        )
+        monkeypatch.setattr(server, "_HOSTED_CODE_GRAPH", settings)
+
+    # Simulate an upload whose batches all succeeded but finalize failed.
+    with monkeypatch.context() as failed_finalize:
+        failed_finalize.setattr(
+            PostgresCodeGraphStore,
+            "finalize",
+            lambda self, _session: (_ for _ in ()).throw(RuntimeError("simulated finalize error")),
+        )
+        out = StringIO()
+        assert admin.run(resume_args, environ=live_target, stdout=out, stderr=StringIO()) == 1
+        assert json.loads(out.getvalue())["error"] == "resume_failed"
+
+    with psycopg.connect(clean_postgres, autocommit=True) as conn:
+        [(charged_bytes,)] = conn.execute(
+            "SELECT coalesce(sum(charged_bytes), 0) FROM iwiki.publication_usage"
+        ).fetchall()
+        assert charged_bytes > 0
+        # Expire the staged upload inside staging_retention_seconds and tighten quota to 1x upload.
+        conn.execute(
+            "UPDATE iwiki.code_graph_publication_sessions "
+            "SET lease_expires_at = clock_timestamp() - interval '1 minute' "
+            "WHERE state = 'staging'"
+        )
+        install(replace(original, max_publisher_staged_bytes=int(charged_bytes)))
+
+        # Publisher self-service --abort-resume reclaims 100% of expired staged_bytes immediately.
+        abort_out = StringIO()
+        assert admin.run(abort_args, environ=live_target, stdout=abort_out, stderr=StringIO()) == 0
+        aborted = json.loads(abort_out.getvalue())
+        assert aborted == {"state": "aborted", "aborted": True, "outcome_unknown": False}
+        assert conn.execute(
+            "SELECT coalesce(sum(charged_bytes), 0) FROM iwiki.publication_usage"
+        ).fetchone() == (0,)
+
+    # A fresh resumable upload now fits inside the 1x quota and activates cleanly.
+    fresh_out = StringIO()
+    assert admin.run(resume_args, environ=live_target, stdout=fresh_out, stderr=StringIO()) == 0
+    assert json.loads(fresh_out.getvalue())["state"] == "ready"

@@ -404,3 +404,70 @@ def test_hosted_skew_does_not_change_lease_or_recovery_deadline(hosted_empty_cod
     for batch in graph.batches:
         assert store.publish_batch(session, batch) == {"accepted": True}
     assert store.finalize(session)["state"] == "ready"
+
+
+def test_aborting_expired_staging_session_immediately_reclaims_staged_bytes(pg_graph):
+    full_bytes = sum(batch.byte_count for batch in pg_graph.batches)
+    _limits(pg_graph, owner_bytes=full_bytes)
+    expired = pg_graph.complete_session()
+    pg_graph.advance_clock(pg_graph.session_ttl_seconds + 1)
+    assert _totals(pg_graph) == (0, full_bytes)
+
+    fresh = pg_graph.begin()
+    assert pg_graph.publish_batch(fresh, pg_graph.batches[0])["resource"] == "staged_bytes"
+
+    assert pg_graph.abort(expired) == {"state": "aborted"}
+    assert _totals(pg_graph) == (1, 0)
+
+    pg_graph.upload_all(fresh)
+    assert pg_graph.finalize(fresh)["state"] == "ready"
+    assert _totals(pg_graph) == (0, 0)
+
+
+def test_publish_batch_reclaims_past_retention_expired_upload_on_quota_exceeded(pg_graph):
+    batch = pg_graph.batches[0]
+    _limits(pg_graph, owner_bytes=batch.byte_count)
+    old = pg_graph.begin()
+    assert pg_graph.publish_batch(old, batch) == {"accepted": True}
+
+    # Expire old, staying just inside staging_retention_seconds when fresh begins.
+    pg_graph.advance_clock(pg_graph.session_ttl_seconds + pg_graph.staging_retention_seconds - 5)
+    fresh = pg_graph.begin()
+    assert pg_graph.publish_batch(fresh, batch)["resource"] == "staged_bytes"
+
+    # Cross old's retention cutoff while fresh still holds a valid lease.
+    pg_graph.advance_clock(10)
+    assert pg_graph.publish_batch(fresh, batch) == {"accepted": True}
+    assert _totals(pg_graph) == (1, batch.byte_count)
+
+
+def test_abort_after_session_cleanup_replays_ready_or_reports_expired(pg_graph):
+    completed = pg_graph.store.begin(
+        pg_graph.header,
+        attempt_key="abort-after-cleanup-ready",
+        recovery_deadline=int(pg_graph._now().timestamp()) + 600,
+        max_batch_rows=1000,
+        max_batch_bytes=1_000_000,
+    )
+    pg_graph.upload_all(completed)
+    ready = pg_graph.finalize(completed)
+    pg_graph.write_markdown_page("updated", "# Updated\n\n## Body\nChanged.\n")
+    pg_graph.finalize(pg_graph.complete_session())
+    pg_graph.advance_clock(pg_graph.superseded_retention_seconds + 1)
+    pg_graph.store.run_cleanup_cycle()
+    assert pg_graph.session(completed) is None
+    assert pg_graph.abort(completed) == ready
+    assert pg_graph.with_owner("foreign-owner").abort(completed)["error"] == "unauthorized"
+
+    abandoned = pg_graph.store.begin(
+        pg_graph.header,
+        attempt_key="abort-after-cleanup-expired",
+        recovery_deadline=int(pg_graph._now().timestamp()) + 600,
+        max_batch_rows=1000,
+        max_batch_bytes=1_000_000,
+    )
+    pg_graph.publish_batch(abandoned, pg_graph.batches[0])
+    pg_graph.advance_clock(pg_graph.session_ttl_seconds + pg_graph.staging_retention_seconds + 1)
+    pg_graph.store.cleanup_staging(pg_graph._now())
+    assert pg_graph.session(abandoned) is None
+    assert pg_graph.abort(abandoned)["error"] == "session_expired"

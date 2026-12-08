@@ -222,7 +222,22 @@ A new session consumes one slot until completion, cancellation or effective leas
 An acknowledged batch consumes its canonical JSON payload size in bytes. Finalization,
 cancellation and cleanup return those bytes when deletion commits. An expired upload
 still consumes bytes during staging retention and until cleanup deletes the data.
-Measure database disk usage and peak finalization memory separately.
+Measure database disk usage and peak finalization memory separately. When sizing
+`max_publisher_staged_bytes` for a large repository, allow at least twice the largest
+staged upload (or lower `staging_retention_seconds`) if failed/expired uploads may overlap
+with retries.
+
+From server 0.7.341, operators can inspect effective quota limits, live vs expired staging
+usage, and accounting consistency without triggering schema migrations via
+`iwiki-mcp publication status --config <admin-server.toml> --json`, reclaim expired
+staging uploads while protecting live sessions via
+`iwiki-mcp publication cleanup --config <admin-server.toml> [--include-retained] [--dry-run] --json`,
+and apply updated `[code_graph]` limits/retention to `iwiki.publication_policy` via
+`iwiki-mcp publication sync-policy --config <admin-server.toml> --json` (then restart
+serving replicas with matching `server.toml`). On a `staged_bytes` refusal during batch
+upload, the server also reclaims any past-retention expired staging sessions for that
+domain and retries once before returning `publication_quota_exceeded`, logging a safe
+`code_graph_quota_refused` operator warning.
 
 From server 0.7.337, PostgreSQL inserts up to 1,000 relations per statement during finalization. From server 0.7.340, files, symbols, and derived Wiki links use the same 1,000-row statement bound, staged batch materialization chunks reads above 16 MiB, and PostgreSQL `statement_timeout` (SQLSTATE `57014`) returns a retryable `statement_timeout` error while operator logs record stage timings, counts, and allowlisted SQLSTATE/error classes without SQL text, paths, or secrets. All inserts commit together. If an insert fails, readers keep the previous snapshot and the publisher can retry finalization on the same valid upload.
 
@@ -366,7 +381,13 @@ iwiki-mcp code publish --project /path/to/checkout --resume --json
 
 The CLI pins the exported graph privately on the publishing machine. Keep that local cache until publication finishes. Recovery uses the pinned bytes even if the checkout changes. The client checks the original session's receipts and sends missing batches. If finalization already succeeded, the command returns that attempt's revision, even when another snapshot has since become active. The CLI requests 23 h 55 min under the server’s 24-hour cap. A client clock ahead by over five minutes can cause rejection. Check clock synchronization before retrying. The original deadline is fixed and the staging lease can expire earlier.
 
-Use the same checkout, domain, endpoint and authorized owner. After expiry or a conflict inspect the active snapshot before starting another upload. Repeating a completed attempt replays its result. To discard its local record, run:
+Use the same checkout, domain, endpoint and authorized owner. After expiry or a conflict inspect the active snapshot before starting another upload. Repeating a completed attempt replays its result. To abort the pinned remote session (reclaiming its staged bytes immediately, even if its lease has already expired) and clear the local checkpoint, run:
+
+```bash
+iwiki-mcp code publish --project /path/to/checkout --abort-resume --json
+```
+
+If the pinned upload already activated on the server, `--abort-resume` preserves the active snapshot, returns its `snapshot_revision`, and clears the local record. To discard only the local record offline without contacting the server or requiring the original bearer token, run:
 
 ```bash
 iwiki-mcp code publish --project /path/to/checkout --forget-resume --json
@@ -383,6 +404,7 @@ If publication returns `index_failed` with reason `parse_checkpoint_storage_fail
 | Transport failure | Keep the checkpoint and repeat the original resume command with the original token. |
 | Local storage I/O failed | Check free space, quotas and filesystem health. Keep the checkpoint and repeat the same command after storage recovers. |
 | Busy | Wait for the publisher holding the checkpoint or the server lock to finish. |
+| Quota exceeded (`code=publication_quota_exceeded`, `resource=staged_bytes`) | If an abandoned or expired local checkpoint exists, run `--abort-resume` with the original token to immediately release its staged bytes. Otherwise inspect usage with `iwiki-mcp publication status --config <admin-server.toml> --json`, reclaim dead expired uploads with `iwiki-mcp publication cleanup --include-retained --dry-run` (then without `--dry-run`), or raise `max_publisher_staged_bytes` / lower `staging_retention_seconds` via `publication sync-policy` and service restart. |
 | Statement timeout (`code=statement_timeout`) | Inspect the hosted server's `code_graph_finalize` / `code_graph_refresh_links` stage log (`stage=`, `sqlstate=57014`, per-stage timings), then repeat the original `--resume` command while the lease and recovery deadline remain valid. |
 | Expired or conflicting attempt | Read `wiki_code_status` in the verified primary. Record the active revision before deciding whether to start another upload. |
 | Target mismatch or access denied | Restore the original project configuration, endpoint and credential. Changing the primary selects another checkpoint. |

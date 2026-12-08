@@ -2221,11 +2221,15 @@ def wiki_code_refresh_links(domain: str) -> dict:
 
 @_safe
 @_code_safe
-def wiki_code_publish_abort(session_id: str) -> dict:
+def wiki_code_publish_abort(
+    session_id: str, require_session_binding: bool = False
+) -> dict:
     """Discard one owned staging session without touching the active snapshot."""
-    return _code_publication_service(_resolved_binding()).abort_from_mapping(
-        session_id
+    service = _code_publication_service(
+        _resolved_binding(), require_session_binding=require_session_binding,
     )
+    result = service.abort_from_mapping(session_id)
+    return _with_binding_provenance(result) if require_session_binding else result
 
 
 @_safe

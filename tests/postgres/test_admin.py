@@ -1176,3 +1176,147 @@ def test_import_ignores_top_level_metadata_but_keeps_nested_hidden_page(
     assert {f"{domain}/{slug}.md" for domain, slug, _markdown in scanned} == set(
         pages
     )
+
+
+def test_publication_status_cleanup_and_sync_policy_protect_live_uploads(
+    pg_graph, admin_runtime
+):
+    config, environ = admin_runtime
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "\n[code_graph]\n"
+        + f"staging_retention_seconds = {pg_graph.staging_retention_seconds}\n",
+        encoding="utf-8",
+    )
+    batch = pg_graph.batches[0]
+
+    # t=0: past_retention (expires t=30, past 60s retention at t=90)
+    past_retention = pg_graph.begin()
+    assert pg_graph.publish_batch(past_retention, batch) == {"accepted": True}
+    # t=45: expired_retained (expires t=75, past retention at t=135)
+    pg_graph.advance_clock(45)
+    expired_retained = pg_graph.begin()
+    assert pg_graph.publish_batch(expired_retained, batch) == {"accepted": True}
+    # t=85: live (expires t=115); neither expired session is past 60s retention yet.
+    pg_graph.advance_clock(40)
+    live = pg_graph.begin()
+    assert pg_graph.publish_batch(live, batch) == {"accepted": True}
+    # t=95: past_retention is past retention, expired_retained is expired & retained, live is live.
+    pg_graph.advance_clock(10)
+
+    rc, out, err = _run(
+        ["publication", "status", "--config", str(config), "--json"], environ
+    )
+    assert rc == 0, err
+    status = json.loads(out)
+    # GraphFixture sets superseded_retention_seconds=60 while HostedCodeGraphConfig uses 86400.
+    assert status["policy"]["staging_retention_seconds"] == pg_graph.staging_retention_seconds
+    assert status["policy"]["matches_config"] is False
+    assert status["server"]["accounting_consistent"] is True
+    assert status["server"]["live_sessions"] == 1
+    assert status["server"]["expired_sessions"] == 2
+    assert status["server"]["reclaimable_past_retention_sessions"] == 1
+    assert status["server"]["reclaimable_expired_sessions"] == 2
+    assert status["server"]["total_charged_bytes"] == 3 * batch.byte_count
+
+    rc, out, err = _run(
+        ["publication", "cleanup", "--config", str(config), "--dry-run", "--json"],
+        environ,
+    )
+    assert rc == 0, err
+    preview = json.loads(out)
+    assert preview["dry_run"] is True
+    assert preview["candidate_sessions"] == 1
+    assert preview["candidate_bytes"] == batch.byte_count
+    assert preview["live_sessions_preserved"] == 1
+
+    rc, out, err = _run(
+        ["publication", "cleanup", "--config", str(config), "--json"], environ
+    )
+    assert rc == 0, err
+    default_clean = json.loads(out)
+    assert default_clean["reclaimed_sessions"] == 1
+    assert default_clean["reclaimed_bytes"] == batch.byte_count
+    assert default_clean["live_sessions_preserved"] == 1
+    assert default_clean["after"]["expired_sessions"] == 1
+    assert default_clean["accounting_consistent"] is True
+
+    rc, out, err = _run(
+        [
+            "publication",
+            "cleanup",
+            "--config",
+            str(config),
+            "--include-retained",
+            "--dry-run",
+            "--json",
+        ],
+        environ,
+    )
+    assert rc == 0, err
+    retained_preview = json.loads(out)
+    assert retained_preview["candidate_sessions"] == 1
+    assert retained_preview["candidate_bytes"] == batch.byte_count
+
+    rc, out, err = _run(
+        [
+            "publication",
+            "cleanup",
+            "--config",
+            str(config),
+            "--include-retained",
+            "--json",
+        ],
+        environ,
+    )
+    assert rc == 0, err
+    reclaimed = json.loads(out)
+    assert reclaimed["reclaimed_sessions"] == 1
+    assert reclaimed["reclaimed_bytes"] == batch.byte_count
+    assert reclaimed["live_sessions_preserved"] == 1
+    assert reclaimed["live_bytes_preserved"] == batch.byte_count
+    assert reclaimed["after"]["expired_sessions"] == 0
+    assert reclaimed["accounting_consistent"] is True
+
+    # Live upload remains completely intact and can finish activation.
+    pg_graph.upload_all(live)
+    assert pg_graph.finalize(live)["state"] == "ready"
+
+    # Synchronize updated policy limits cleanly without re-provisioning roles.
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            f"staging_retention_seconds = {pg_graph.staging_retention_seconds}\n",
+            "staging_retention_seconds = 3600\nmax_publisher_staged_bytes = 536870912\n",
+        ),
+        encoding="utf-8",
+    )
+    rc, out, err = _run(
+        ["publication", "status", "--config", str(config), "--json"], environ
+    )
+    assert rc == 0, err
+    assert json.loads(out)["policy"]["matches_config"] is False
+
+    rc, out, err = _run(
+        ["publication", "sync-policy", "--config", str(config), "--dry-run", "--json"],
+        environ,
+    )
+    assert rc == 0, err
+    assert json.loads(out)["changed"] is True
+
+    rc, out, err = _run(
+        ["publication", "sync-policy", "--config", str(config), "--json"], environ
+    )
+    assert rc == 0, err
+    synced = json.loads(out)
+    assert synced["changed"] is True
+    assert synced["after"]["max_publisher_staged_bytes"] == 536_870_912
+    assert synced["after"]["staging_retention_seconds"] == 3600
+
+    rc, out, err = _run(
+        ["publication", "status", "--config", str(config), "--json"], environ
+    )
+    assert rc == 0, err
+    final_status = json.loads(out)
+    assert final_status["policy"]["matches_config"] is True
+    assert final_status["policy"]["max_publisher_staged_bytes"] == 536_870_912
+    assert final_status["policy"]["staging_retention_seconds"] == 3600

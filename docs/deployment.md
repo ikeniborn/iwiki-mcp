@@ -106,6 +106,22 @@ max_server_staged_bytes = 2147483648
 max_publisher_staged_bytes = 268435456
 ```
 
+To inspect effective quota limits, live vs expired staging usage, and accounting consistency
+without running migrations, use the owner-role administration commands:
+
+```bash
+iwiki-mcp publication status --config /opt/iwiki-mcp/admin-server.toml --json
+iwiki-mcp publication cleanup --config /opt/iwiki-mcp/admin-server.toml --include-retained --dry-run --json
+iwiki-mcp publication cleanup --config /opt/iwiki-mcp/admin-server.toml --include-retained --json
+iwiki-mcp publication sync-policy --config /opt/iwiki-mcp/admin-server.toml --json
+```
+
+`publication cleanup` protects every live staging session (`expires_at > now`) and every
+active/ready snapshot; without `--include-retained`, it removes only expired staging rows
+older than `staging_retention_seconds`. When changing `[code_graph]` limits or retention in
+`server.toml`, update `admin-server.toml` to match, run `publication sync-policy`, and
+restart the hosted service so `require_publication_pair` validates identical policy.
+
 `statement_timeout_ms` and `lock_timeout_ms` bound the code-graph maintenance pool exactly
 as they bound the tools-and-auth pool: `prepare_runtime` builds both pools' `options` from
 these same two values, so a cleanup DELETE now waits at most `lock_timeout_ms` for a lock

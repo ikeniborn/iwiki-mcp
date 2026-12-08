@@ -48,17 +48,22 @@ _RESUME_SCHEMA = {
     "wiki_code_publish_batch": {"require_session_binding"},
     "wiki_code_publish_finalize": {"require_session_binding"},
 }
+_ABORT_RESUME_SCHEMA = {
+    "wiki_code_publish_abort": {"session_id", "require_session_binding"},
+}
 
 
-async def _resume_capabilities(session) -> dict[str, object]:
-    missing = set(_RESUME_SCHEMA)
+async def _resume_capabilities(
+    session, required_schema: Mapping[str, set[str]] = _RESUME_SCHEMA
+) -> dict[str, object]:
+    missing = set(required_schema)
     seen_cursors = set()
     cursor = None
     while missing:
         page = await session.list_tools(cursor=cursor)
         for tool in page.tools:
             name = tool.name
-            if name in missing and _RESUME_SCHEMA[name].issubset(
+            if name in missing and required_schema[name].issubset(
                 tool.inputSchema.get("properties", {})
             ):
                 missing.remove(name)
@@ -236,7 +241,9 @@ class RemoteMcpTransport:
     ) -> tuple[dict[str, object], str]:
         headers = {"Authorization": f"Bearer {self._token}"}
         if self._verify_binding and tool_name in (
-            "wiki_code_publish_batch", "wiki_code_publish_finalize",
+            "wiki_code_publish_batch",
+            "wiki_code_publish_finalize",
+            "wiki_code_publish_abort",
         ):
             arguments["require_session_binding"] = True
         status_call = tool_name == "wiki_code_status"
@@ -270,7 +277,12 @@ class RemoteMcpTransport:
                         if _confirmed_bind(binding, self._primary):
                             origin = "bound_tool"
                 if tool_name == "tools/list":
-                    return await _resume_capabilities(session), origin
+                    required = (
+                        _ABORT_RESUME_SCHEMA
+                        if arguments.get("schema") == "abort_resume"
+                        else _RESUME_SCHEMA
+                    )
+                    return await _resume_capabilities(session, required), origin
                 result = await session.call_tool(tool_name, arguments=arguments)
                 if self._verify_binding:
                     payload = _decoded(result)
@@ -317,6 +329,10 @@ class McpSnapshotPublisher:
     def check_resume_support(self) -> dict[str, object]:
         """Verify the remote tool schemas before pinning or beginning an attempt."""
         return self._transport.call("tools/list", {})
+
+    def check_abort_resume_support(self) -> dict[str, object]:
+        """Verify the remote abort tool supports verified session binding."""
+        return self._transport.call("tools/list", {"schema": "abort_resume"})
 
     def begin(
         self, header: SnapshotHeader, *, attempt_key: str | None = None,
