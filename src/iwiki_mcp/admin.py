@@ -22,7 +22,7 @@ from . import base as wiki_base
 from .codegraph import application as _codegraph_application
 from .codegraph.config import CodeGraphConfigError
 from .codegraph.mcp_adapter import CodeGraphAdapterError
-from .codegraph.publication import quota_resource
+from .codegraph.publication import quota_resource, safe_publication_failure_code
 from .engine.config import Config
 from .engine.config import ConfigError as _EngineConfigError
 from .engine.config import (
@@ -346,8 +346,16 @@ def _write_code_failure(
     checkpoint_failure: bool = False,
     export_busy: bool = False,
     resource: str | None = None,
+    detail_code: str | None = None,
 ) -> None:
     if json_output:
+        extra: dict[str, object] = {}
+        if resource:
+            extra = {"code": "publication_quota_exceeded", "resource": resource}
+        elif export_busy:
+            extra = {"code": "busy"}
+        elif detail_code:
+            extra = {"code": detail_code}
         _write_code_json(
             stream,
             {
@@ -355,9 +363,7 @@ def _write_code_failure(
                 "publish_mode": publish_mode,
                 "error": error,
                 "duration_ms": duration_ms,
-                **({"code": "publication_quota_exceeded", "resource": resource}
-                   if resource else {}),
-                **({"code": "busy"} if export_busy else {}),
+                **extra,
                 **({"reason": "parse_checkpoint_storage_failed"} if checkpoint_failure else {}),
             },
         )
@@ -385,12 +391,17 @@ def _write_code_failure(
     line = f"iwiki-mcp: {messages.get(error, 'code graph recovery failed')} (code={error})\n"
     if export_busy:
         line = "iwiki-mcp: local code graph is busy (code=publication_failed)\n"
-    if resource:
+    elif resource:
         line = (f"iwiki-mcp: publication_quota_exceeded (resource={resource}, category={error}). "
                 "Retry after capacity is available.\n")
-    if checkpoint_failure:
+    elif checkpoint_failure:
         line = ("iwiki-mcp: parse_checkpoint_storage_failed: check local cache permissions "
                 "and available space (code=index_failed)\n")
+    elif detail_code:
+        line = (
+            f"iwiki-mcp: {messages.get(error, 'code graph recovery failed')} "
+            f"(code={error}, reason={detail_code})\n"
+        )
     detached = threading.Event()
     writer = threading.Thread(
         target=_write_code_stderr, args=(stream, line, detached),
@@ -502,7 +513,7 @@ def _run_code_publish(
     except _codegraph_application.CodeGraphResumeError as exc:
         _write_code_failure(out if args.json else err, json_output=args.json,
                             publish_mode=exc.publish_mode, error=exc.code, duration_ms=0,
-                            resource=exc.quota_resource)
+                            resource=exc.quota_resource, detail_code=exc.detail_code)
         return exc.exit_code
     except _codegraph_application.CodeGraphPublishError as exc:
         error, exit_code = {
@@ -574,6 +585,11 @@ def _run_code_publish(
             export_busy=(error == "publication_failed" and outcome.publication.get("code") == "busy"
                          and outcome.publication.get("error") == "code graph is busy"),
             resource=quota_resource(outcome.publication) if error == "publication_failed" else None,
+            detail_code=(
+                safe_publication_failure_code(outcome.publication)
+                if error == "publication_failed"
+                else None
+            ),
         )
         return 1
 

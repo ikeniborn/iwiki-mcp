@@ -162,18 +162,24 @@ revision or the new one, never a partial upload. Repeating an accepted ordinal w
 same rows succeeds idempotently; repeating it with different rows returns
 `batch_conflict`.
 
-PostgreSQL activation inserts each graph row kind and the derived Wiki links with one
-set-based, RLS-compatible statement. Pipelined `executemany` is not sufficient here: it
-still executes one `INSERT` per row, so a 100,000-row snapshot can exhaust the remote
-call deadline under database load even when network round trips are hidden.
+PostgreSQL activation inserts graph rows (files, symbols, relations) and derived Wiki
+links using bounded set-based, RLS-compatible statements of up to 1,000 rows per
+statement inside one atomic transaction. Pipelined `executemany` is not sufficient here:
+it still executes one `INSERT` per row, so a 100,000-row snapshot can exhaust the remote
+call deadline under database load even when network round trips are hidden. Staged batches
+larger than 16 MiB are materialized in bounded contiguous ordinal chunks, selector
+derivation pre-indexes the snapshot once per pass and isolates per-page selector errors
+while preserving legacy non-`code:` frontmatter, and `wiki_code_refresh_links` reads only
+the projected columns needed for link resolution.
 
-Retry the whole publication after `busy`, `session_expired`, `snapshot_conflict`,
-`revision_mismatch`, or `markdown_unavailable`: begin a new session and resend. A
-`snapshot_conflict` means the active snapshot or the destination Markdown changed while
-the session was open, so the rebuilt graph must be published against the current state.
-Expired staging sessions are cleaned up in bounded batches when the next session begins,
-inline and synchronously — distinct from the superseded-snapshot worker above, which is
-the only background daemon in this path.
+Retry the whole publication after `busy`, `statement_timeout`, `session_expired`,
+`snapshot_conflict`, `revision_mismatch`, or `markdown_unavailable`: begin a new session
+and resend (for `--resume`, retry the same command while the session and recovery deadline
+remain valid). A `snapshot_conflict` means the active snapshot or the destination Markdown
+changed while the session was open, so the rebuilt graph must be published against the
+current state. Expired staging sessions are cleaned up in bounded batches when the next
+session begins, inline and synchronously — distinct from the superseded-snapshot worker
+above, which is the only background daemon in this path.
 
 For PostgreSQL or remote MCP reads, `include_source=true` returns graph context without
 source plus `source_unavailable`; the server never fetches source from the publisher.
@@ -218,16 +224,19 @@ cancellation and cleanup return those bytes when deletion commits. An expired up
 still consumes bytes during staging retention and until cleanup deletes the data.
 Measure database disk usage and peak finalization memory separately.
 
-From server 0.7.337, PostgreSQL inserts up to 1,000 relations per statement during finalization. All inserts commit together. If an insert fails, readers keep the previous snapshot and the publisher can retry finalization on the same valid upload.
+From server 0.7.337, PostgreSQL inserts up to 1,000 relations per statement during finalization. From server 0.7.340, files, symbols, and derived Wiki links use the same 1,000-row statement bound, staged batch materialization chunks reads above 16 MiB, and PostgreSQL `statement_timeout` (SQLSTATE `57014`) returns a retryable `statement_timeout` error while operator logs record stage timings, counts, and allowlisted SQLSTATE/error classes without SQL text, paths, or secrets. All inserts commit together. If an insert fails, readers keep the previous snapshot and the publisher can retry finalization on the same valid upload.
 
 When a request would exceed a limit, the server immediately returns
 `publication_quota_exceeded` with resource `sessions` or `staged_bytes`.
-A lock timeout returns `busy`. Lowering a limit preserves existing uploads.
+A lock timeout returns `busy`; a statement timeout (`57014`) returns `statement_timeout`.
+Lowering a limit preserves existing uploads.
 An identical receipt replay costs zero bytes. The active revision and acknowledged
 receipts survive a refusal. The refused batch does not extend the lease.
 
 The CLI exits with status 1. JSON keeps the existing `error` category
-(`publication_failed` or `resume_failed`) and includes `code` and `resource`.
+(`publication_failed` or `resume_failed`) and includes an allowlisted `code` (for example
+`statement_timeout`, `rebuild_failed`, `publication_quota_exceeded`) and `resource` when
+applicable; text mode emits the same safe code as `reason=<code>`.
 For a resumable upload, keep the checkpoint and repeat the original command after
 capacity returns, while its lease and recovery deadline are valid. An ordinary CLI
 retry starts a new upload.
@@ -374,6 +383,7 @@ If publication returns `index_failed` with reason `parse_checkpoint_storage_fail
 | Transport failure | Keep the checkpoint and repeat the original resume command with the original token. |
 | Local storage I/O failed | Check free space, quotas and filesystem health. Keep the checkpoint and repeat the same command after storage recovers. |
 | Busy | Wait for the publisher holding the checkpoint or the server lock to finish. |
+| Statement timeout (`code=statement_timeout`) | Inspect the hosted server's `code_graph_finalize` / `code_graph_refresh_links` stage log (`stage=`, `sqlstate=57014`, per-stage timings), then repeat the original `--resume` command while the lease and recovery deadline remain valid. |
 | Expired or conflicting attempt | Read `wiki_code_status` in the verified primary. Record the active revision before deciding whether to start another upload. |
 | Target mismatch or access denied | Restore the original project configuration, endpoint and credential. Changing the primary selects another checkpoint. |
 | Ready after replay | Record the returned revision as the outcome of this attempt. Query status separately when the currently active revision matters. |

@@ -165,12 +165,12 @@ _Loader.add_constructor("tag:yaml.org,2002:timestamp",
                         lambda loader, node: _Timestamp(loader.construct_scalar(node)))
 
 
-def _parse_block(block: str) -> dict:
-    lines = block.splitlines()
+def _extract_code(lines: list[str]) -> tuple[object | None, list[str]]:
+    cleaned = list(lines)
     code = None
     index = 0
-    while index < len(lines):
-        line = lines[index]
+    while index < len(cleaned):
+        line = cleaned[index]
         index += 1
         if not re.match(r"^code\s*:", line):
             continue
@@ -181,13 +181,18 @@ def _parse_block(block: str) -> dict:
             code = _scalar(inline)
             continue
         start = index
-        while index < len(lines) and (
-            not lines[index].strip() or lines[index].startswith((" ", "\t"))
+        while index < len(cleaned) and (
+            not cleaned[index].strip() or cleaned[index].startswith((" ", "\t"))
         ):
             index += 1
-        code = _nested_code(lines[start:index])
+        code = _nested_code(cleaned[start:index])
         # Selectors have a narrower legacy grammar with opaque literal values.
-        lines[start:index] = [""] * (index - start)
+        cleaned[start:index] = [""] * (index - start)
+    return code, cleaned
+
+
+def _parse_block(block: str, *, extracted: tuple[object | None, list[str]] | None = None) -> dict:
+    code, lines = _extract_code(block.splitlines()) if extracted is None else extracted
     loader = _Loader("\n".join(lines))
     try:
         node = loader.get_single_node()
@@ -230,8 +235,10 @@ def split(content: str, *, strict_code: bool = False,
     if not match:
         return {}, content
     block = match.group(1)
+    extracted_code: object | None = None
     try:
-        meta = _parse_block(block)
+        extracted_code, lines = _extract_code(block.splitlines())
+        meta = _parse_block(block, extracted=(extracted_code, lines))
     except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
         if strict_code or (strict_selectors and isinstance(exc, _SelectorError)):
             if isinstance(exc, FrontmatterError):
@@ -243,6 +250,8 @@ def split(content: str, *, strict_code: bool = False,
             if line and not line[0].isspace() and ":" in line:
                 key, _, value = line.partition(":")
                 values[key.strip()] = _scalar(value.strip())
+        if extracted_code is not None:
+            values["code"] = extracted_code
         meta = _OpaqueMeta(values, content[:match.end()])
     return meta, content[match.end():]
 

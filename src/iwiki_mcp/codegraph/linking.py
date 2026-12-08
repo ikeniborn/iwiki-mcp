@@ -313,7 +313,7 @@ def _glob_matches(path: str, pattern: str) -> bool:
 def _code_mapping(markdown: str | Mapping[str, object]) -> object | None:
     if isinstance(markdown, str):
         try:
-            meta, _body = frontmatter.split(markdown, strict_code=True)
+            meta, _body = frontmatter.split(markdown, strict_selectors=True)
         except frontmatter.FrontmatterError as exc:
             raise SelectorError(str(exc)) from exc
     elif isinstance(markdown, Mapping):
@@ -321,6 +321,60 @@ def _code_mapping(markdown: str | Mapping[str, object]) -> object | None:
     else:
         raise SelectorError("Wiki page must be Markdown or frontmatter mapping")
     return meta.get("code")
+
+
+@dataclass(frozen=True)
+class SnapshotSelectorIndex:
+    """Pre-indexed snapshot files and symbols for repeated selector resolution."""
+
+    files_by_path: Mapping[str, Mapping[str, object]]
+    sorted_files: tuple[tuple[str, Mapping[str, object]], ...]
+    symbols_by_name: Mapping[str, tuple[Mapping[str, object], ...]]
+
+
+def index_selector_snapshot(
+    snapshot: Mapping[str, Sequence[Mapping[str, object]]],
+    *,
+    check_control: Callable[[], None] | None = None,
+) -> SnapshotSelectorIndex:
+    """Index files and symbols once so multi-page derivation stays linear."""
+    work = 0
+
+    def checkpoint() -> None:
+        nonlocal work
+        work += 1
+        if check_control is not None and (work == 1 or work % 32 == 0):
+            check_control()
+
+    checkpoint()
+    files = _snapshot_rows(snapshot, "files")
+    symbols = _snapshot_rows(snapshot, "symbols")
+    files_by_path: dict[str, Mapping[str, object]] = {}
+    for row in files:
+        checkpoint()
+        if isinstance(row, Mapping) and "path" in row and "file_id" in row:
+            files_by_path[str(row["path"])] = row
+    raw_symbols_by_name: dict[str, list[Mapping[str, object]]] = {}
+    for row in symbols:
+        checkpoint()
+        if (
+            not isinstance(row, Mapping)
+            or "qualified_name" not in row
+            or "symbol_id" not in row
+        ):
+            continue
+        raw_symbols_by_name.setdefault(str(row["qualified_name"]), []).append(row)
+    symbols_by_name = {
+        name: tuple(
+            sorted(candidates, key=lambda candidate: str(candidate["symbol_id"]))
+        )
+        for name, candidates in raw_symbols_by_name.items()
+    }
+    return SnapshotSelectorIndex(
+        files_by_path=files_by_path,
+        sorted_files=tuple(sorted(files_by_path.items())),
+        symbols_by_name=symbols_by_name,
+    )
 
 
 def binding_selector_mapping(
@@ -343,6 +397,7 @@ def resolve_selectors(
     domain: str = "",
     page_id: str = "",
     check_control: Callable[[], None] | None = None,
+    snapshot_index: SnapshotSelectorIndex | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Resolve one page against one coherent schema-v2 snapshot."""
     code = _code_mapping(markdown)
@@ -358,19 +413,13 @@ def resolve_selectors(
             check_control()
 
     checkpoint()
-    files = _snapshot_rows(snapshot, "files")
-    symbols = _snapshot_rows(snapshot, "symbols")
-    files_by_path: dict[str, Mapping[str, object]] = {}
-    for row in files:
-        checkpoint()
-        if isinstance(row, Mapping) and "path" in row and "file_id" in row:
-            files_by_path[str(row["path"])] = row
-    symbols_by_name: dict[str, list[Mapping[str, object]]] = {}
-    for row in symbols:
-        checkpoint()
-        if not isinstance(row, Mapping) or not {"qualified_name", "symbol_id"} <= set(row):
-            continue
-        symbols_by_name.setdefault(str(row["qualified_name"]), []).append(row)
+    indexed = (
+        snapshot_index
+        if snapshot_index is not None
+        else index_selector_snapshot(snapshot, check_control=check_control)
+    )
+    files_by_path = indexed.files_by_path
+    symbols_by_name = indexed.symbols_by_name
 
     selected: dict[tuple[str, str], dict[str, object]] = {}
 
@@ -423,10 +472,7 @@ def resolve_selectors(
 
     for qualified_name in symbol_names:
         checkpoint()
-        for row in sorted(
-            symbols_by_name.get(qualified_name, ()),
-            key=lambda candidate: str(candidate["symbol_id"]),
-        ):
+        for row in symbols_by_name.get(qualified_name, ()):
             checkpoint()
             admit(
                 "symbol", qualified_name, symbol_id=str(row["symbol_id"])
@@ -438,7 +484,7 @@ def resolve_selectors(
             admit("file", path, file_id=str(row["file_id"]))
     for pattern in source_globs:
         checkpoint()
-        for path, row in sorted(files_by_path.items()):
+        for path, row in indexed.sorted_files:
             checkpoint()
             if _glob_matches(path, pattern):
                 admit("source_glob", pattern, file_id=str(row["file_id"]))
@@ -535,7 +581,7 @@ def _lint_pages(wiki_dir: str, domain: str) -> Iterator[tuple[str, str, object]]
                 markdown = b"".join(chunks).decode("utf-8")
                 try:
                     meta, _body = frontmatter.split(
-                        markdown, strict_code=True
+                        markdown, strict_selectors=True
                     )
                     code = meta.get("code")
                 except frontmatter.FrontmatterError:
@@ -864,6 +910,8 @@ def _lint_ready_domain(
         symbols_by_name: dict[str, list[Mapping[str, object]]] = {}
         for row in symbols:
             symbols_by_name.setdefault(str(row["qualified_name"]), []).append(row)
+        snapshot_rows = {"files": files, "symbols": symbols}
+        snapshot_index = index_selector_snapshot(snapshot_rows)
         observed_pages: set[str] = set()
         for page_id, _relative, code in _lint_pages(wiki_dir, domain):
             observed_pages.add(page_id)
@@ -879,9 +927,10 @@ def _lint_ready_domain(
             findings.extend(page_findings)
             expected_links = resolve_selectors(
                 {"code": valid},
-                {"files": files, "symbols": symbols},
+                snapshot_rows,
                 domain=domain,
                 page_id=page_id,
+                snapshot_index=snapshot_index,
             )
             expected_rows = {
                 (
@@ -1317,7 +1366,7 @@ class WikiSelectorResolver:
             else:
                 try:
                     block = prefix[:end + 5].decode("utf-8")
-                    meta, _body = frontmatter.split(block, strict_code=True)
+                    meta, _body = frontmatter.split(block, strict_selectors=True)
                     if "code" in meta:
                         selectors = validate_code_mapping(meta["code"])
                 except (UnicodeError, frontmatter.FrontmatterError, SelectorError):
@@ -1483,6 +1532,7 @@ class WikiSelectorResolver:
         if selector_snapshot.domain != domain:
             raise SelectorError("Wiki selector snapshot domain mismatch")
         coherent = snapshot if snapshot is not None else _parsed_snapshot(parsed_files)
+        indexed = index_selector_snapshot(coherent, check_control=check_control)
         links: list[dict[str, object]] = []
         for page in selector_snapshot.pages:
             if check_control is not None:
@@ -1496,6 +1546,7 @@ class WikiSelectorResolver:
                     domain=domain,
                     page_id=page.page_id,
                     check_control=check_control,
+                    snapshot_index=indexed,
                 )
             except SelectorError:
                 continue

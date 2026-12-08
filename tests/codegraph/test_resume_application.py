@@ -466,3 +466,79 @@ def test_previous_ready_receipt_returns_local_result(project, monkeypatch):
     assert receipt.snapshot_revision == outcome.snapshot_revision
     assert receipt.index["counts"] == outcome.index["counts"]
     assert manifest.read_bytes() == before and not rows.exists()
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected_code"),
+    [
+        (
+            {
+                "error": "statement_timeout",
+                "retryable": True,
+                "hint": "private-sql-hint",
+            },
+            "statement_timeout",
+        ),
+        (
+            {
+                "error": "code graph rebuild failed",
+                "code": "rebuild_failed",
+                "hint": "private-rebuild-hint",
+            },
+            "rebuild_failed",
+        ),
+        (
+            {"error": "markdown_unavailable", "hint": "private-md-hint"},
+            "markdown_unavailable",
+        ),
+        (
+            {"error": "secret-unrecognized-server-error", "hint": "private-hint"},
+            None,
+        ),
+    ],
+)
+@pytest.mark.parametrize("json_output", [True, False])
+def test_resume_cli_preserves_safe_finalize_failure_code_and_retries_receipts(
+    project, monkeypatch, reply, expected_code, json_output
+):
+    from io import StringIO
+    from iwiki_mcp import admin
+
+    peer = Peer(None)
+    monkeypatch.setattr(application, "McpSnapshotPublisher", lambda transport: peer)
+    args = ["code", "publish", "--project", str(project), "--resume"]
+    if json_output:
+        args.append("--json")
+    with monkeypatch.context() as failing:
+        failing.setattr(peer, "finalize", lambda _session: dict(reply))
+        out, err = StringIO(), StringIO()
+        assert admin.run(args, environ=ENV, stdout=out, stderr=err) == 1
+        combined = out.getvalue() + err.getvalue()
+        assert "private-" not in combined
+        assert "secret-unrecognized" not in combined
+        if json_output:
+            failure = json.loads(out.getvalue())
+            assert failure["error"] == "resume_failed"
+            if expected_code is not None:
+                assert failure["code"] == expected_code
+            else:
+                assert "code" not in failure
+        else:
+            assert "code=resume_failed" in err.getvalue()
+            if expected_code is not None:
+                assert f"reason={expected_code}" in err.getvalue()
+            else:
+                assert "reason=" not in err.getvalue()
+
+    receipts_before = dict(peer.receipts)
+    assert receipts_before
+    monkeypatch.setattr(application, "code_runtime", lambda *a, **kw: pytest.fail("rebuilt pin"))
+    out = StringIO()
+    assert admin.run(
+        ["code", "publish", "--project", str(project), "--resume", "--json"],
+        environ=ENV,
+        stdout=out,
+        stderr=StringIO(),
+    ) == 0
+    assert json.loads(out.getvalue())["snapshot_revision"] == peer.terminal
+    assert peer.receipts == receipts_before

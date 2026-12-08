@@ -1028,3 +1028,21 @@ def test_cli_reports_local_export_contention(monkeypatch, json_output):
         assert json.loads(stdout)["code"] == "busy"
     else:
         assert "busy" in stderr
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_cli_reports_statement_timeout_detail_code(monkeypatch, json_output):
+    outcome = _outcome(publication_state="failed")
+    outcome.publication.update(error="statement_timeout", retryable=True, hint="secret-detail")
+    args = ["code", "publish", "--project", "/repo"]
+    if json_output:
+        args.append("--json")
+    code, stdout, stderr = _run(args, monkeypatch, outcome)
+    assert code == 1
+    assert "secret-detail" not in stdout + stderr
+    if json_output:
+        payload = json.loads(stdout)
+        assert payload["error"] == "publication_failed"
+        assert payload["code"] == "statement_timeout"
+    else:
+        assert "code=publication_failed, reason=statement_timeout" in stderr

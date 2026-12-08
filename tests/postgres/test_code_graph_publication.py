@@ -1664,3 +1664,145 @@ def test_keyed_batch_expiry_rolls_back_receipt_and_renewal(
     assert pg_graph.publish_batch(session, batch).get("error") == "session_expired"
     assert pg_graph.batch_count(session) == int(duplicate)
     assert pg_graph.session(session)["lease_expires_at"] == previous
+
+
+def test_finalize_bounds_file_symbol_and_wiki_link_inserts(pg_graph, monkeypatch):
+    import psycopg
+
+    from iwiki_mcp.codegraph.publication import iter_snapshot_batches
+
+    base_file = pg_graph.rows["files"][0]
+    base_symbol = pg_graph.rows["symbols"][0]
+    base_relation = pg_graph.rows["relations"][0]
+    files = [
+        {
+            **base_file,
+            "file_id": f"py:file:{index:064x}",
+            "path": f"src/pkg/mod_{index}.py",
+            "path_casefold": f"src/pkg/mod_{index}.py",
+            "file_local_name": f"mod_{index}.py",
+            "module_id": f"py:module:{index:064x}",
+            "module_key": f"pkg.mod_{index}",
+            "module_qualified_name": f"pkg.mod_{index}",
+            "module_local_name": f"mod_{index}",
+        }
+        for index in range(1001)
+    ]
+    symbols = [
+        {
+            **base_symbol,
+            "symbol_id": f"py:symbol:{index:064x}",
+            "file_id": files[index]["file_id"],
+            "qualified_name": f"pkg.mod_{index}.run",
+            "local_name": "run",
+        }
+        for index in range(1001)
+    ]
+    relations = [
+        {
+            **base_relation,
+            "relation_id": f"relation-{index}",
+            "source_file_id": files[0]["file_id"],
+            "source_module_id": files[0]["module_id"],
+            "source_symbol_id": symbols[0]["symbol_id"],
+            "target_symbol_id": symbols[0]["symbol_id"],
+        }
+        for index in range(1001)
+    ]
+    rows = {**pg_graph.rows, "files": files, "symbols": symbols, "relations": relations}
+    pg_graph.write_markdown_page("architecture", _selector_page("pkg.mod_0.run"))
+    header = pg_graph.header_with_counts(rows)
+    session = pg_graph.begin(header)
+    for batch in iter_snapshot_batches(rows, max_rows=1000, max_bytes=1_000_000):
+        assert pg_graph.publish_batch(session, batch) == {"accepted": True}
+
+    execute = psycopg.Cursor.execute
+    observed = {"files": [], "symbols": [], "relations": [], "wiki_links": []}
+
+    def observe(cursor, query, params=None, **kwargs):
+        if isinstance(query, str):
+            for kind, table in (
+                ("files", "code_graph_files"),
+                ("symbols", "code_graph_symbols"),
+                ("relations", "code_graph_relations"),
+                ("wiki_links", "code_graph_wiki_links"),
+            ):
+                if query.startswith(f"INSERT INTO iwiki.{table} "):
+                    observed[kind].append(len(params[-1].obj))
+        return execute(cursor, query, params, **kwargs)
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", observe)
+    result = pg_graph.finalize(session)
+    assert result["state"] == "ready"
+    assert observed == {
+        "files": [1000, 1],
+        "symbols": [1000, 1],
+        "relations": [1000, 1],
+        "wiki_links": [1000, 1],
+    }
+    assert result["wiki_links"] == 1001
+
+
+def test_finalize_wiki_link_timeout_rolls_back_and_same_upload_retries(pg_graph, monkeypatch):
+    import psycopg
+
+    pg_graph.write_markdown_page("architecture", _selector_page("pkg.module_0.run"))
+    previous = pg_graph.finalize(pg_graph.complete_session())
+    session, header, _ = _stage_relation_graph(pg_graph, 1001)
+    receipts = pg_graph.batch_count(session)
+    execute = psycopg.Cursor.execute
+    link_batches = []
+
+    def cancel_second_link_batch(cursor, query, params=None, **kwargs):
+        if isinstance(query, str) and query.startswith("INSERT INTO iwiki.code_graph_wiki_links "):
+            if link_batches:
+                raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+            result = execute(cursor, query, params, **kwargs)
+            link_batches.append(len(params[-1].obj))
+            return result
+        return execute(cursor, query, params, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Cursor, "execute", cancel_second_link_batch)
+        failed = pg_graph.finalize(session)
+
+    assert failed["error"] == "statement_timeout"
+    assert failed["retryable"] is True
+    assert link_batches == [1000]
+    assert pg_graph.reader_status()["snapshot_revision"] == previous["snapshot_revision"]
+    assert pg_graph.session(session)["state"] == pg_graph.snapshot_state(session) == "staging"
+    assert pg_graph.batch_count(session) == receipts
+    for table in ("files", "symbols", "relations", "wiki_links"):
+        assert pg_graph._query(
+            f"SELECT count(*) FROM iwiki.code_graph_{table} WHERE snapshot_id = "
+            "(SELECT snapshot_id FROM iwiki.code_graph_publication_sessions WHERE session_id = %s)",
+            (session.session_id,), admin=True,
+        ) == [(0,)]
+
+    recovered = pg_graph.finalize(session)
+    assert recovered["state"] == "ready"
+    assert recovered["counts"] == header.expected_counts
+    assert recovered["wiki_links"] == 1001
+    assert pg_graph.reader_status()["snapshot_revision"] == recovered["snapshot_revision"]
+
+
+def test_finalize_and_refresh_tolerate_invalid_selector_and_legacy_yaml_pages(pg_graph):
+    pg_graph.write_markdown_page("architecture", _selector_page("pkg.module_0.run"))
+    pg_graph.write_markdown_page(
+        "legacy",
+        "---\ntype: concept\ntitle: Legacy: unquoted colon\n---\n# Legacy\n\n## Body\ntext\n",
+    )
+    pg_graph.write_markdown_page(
+        "broken-selector",
+        "---\ntype: concept\ntitle: Broken\ncode:\n  unknown:\n    - x\n---\n# Broken\n\n"
+        "## Body\ntext\n",
+    )
+
+    ready = pg_graph.finalize(pg_graph.complete_session())
+    assert ready["state"] == "ready"
+    assert ready["wiki_links"] == 1
+
+    refreshed = pg_graph.store.refresh_wiki_links()
+    assert refreshed["state"] == "ready"
+    assert refreshed["wiki_links"] == 1
+    assert refreshed["wiki_links_stale"] is False

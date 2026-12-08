@@ -682,7 +682,11 @@ class SpecificationService:
         raise RuntimeError("atomic resolution persistence is unavailable")
 
     def resolve(self, domain: str, scenario_id: str) -> ScenarioResolution:
-        from .codegraph.linking import binding_selector_mapping, resolve_selectors
+        from .codegraph.linking import (
+            binding_selector_mapping,
+            index_selector_snapshot,
+            resolve_selectors,
+        )
 
         context = self.store.context(domain, scenario_id)
         if context is None:
@@ -710,15 +714,18 @@ class SpecificationService:
             )
         else:
             fingerprint = graph_state_fingerprint(graph_state)
+            selector_rows = snapshot.selector_rows()
+            indexed = index_selector_snapshot(selector_rows)
             resolved: list[ResolutionAttempt] = []
             for binding in context.bindings:
                 links = resolve_selectors(
                     {"code": binding_selector_mapping(
                         binding.selector_kind, binding.selector
                     )},
-                    snapshot.selector_rows(),
+                    selector_rows,
                     domain=domain,
                     page_id=context.scenario.page_slug,
+                    snapshot_index=indexed,
                 )
                 targets = tuple(sorted({
                     str(link["symbol_id"] or link["file_id"])

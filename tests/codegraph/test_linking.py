@@ -1758,3 +1758,68 @@ def test_wiki_link_rows_cascade_on_symbol_file_and_repository(ready_runtime):
         assert connection.execute(
             "SELECT count(*) FROM wiki_code_links"
         ).fetchone() == (0,)
+
+
+def test_resolve_selectors_with_preindexed_snapshot_matches_direct(link_fixture):
+    indexed = linking.index_selector_snapshot(link_fixture.snapshot)
+    direct = resolve_selectors(
+        link_fixture.markdown,
+        link_fixture.snapshot,
+        domain="project",
+        page_id="project/concept/service",
+    )
+    reused = resolve_selectors(
+        link_fixture.markdown,
+        link_fixture.snapshot,
+        domain="project",
+        page_id="project/concept/service",
+        snapshot_index=indexed,
+    )
+    assert reused == direct
+
+
+def test_resolve_selectors_tolerates_legacy_non_code_yaml_and_keeps_valid_code(
+    link_fixture,
+):
+    legacy_plain = (
+        "---\n"
+        "type: concept\n"
+        "title: Legacy: unquoted colon\n"
+        "---\n"
+        "# Legacy\n\n## Overview\ntext\n"
+    )
+    assert resolve_selectors(legacy_plain, link_fixture.snapshot) == ()
+
+    legacy_with_code = (
+        "---\n"
+        "type: concept\n"
+        "title: Legacy: unquoted colon\n"
+        "code:\n"
+        "  symbols:\n"
+        "    - qualified_name: pkg.service.Service.run\n"
+        "---\n"
+        "# Legacy\n\n## Overview\ntext\n"
+    )
+    links = resolve_selectors(
+        legacy_with_code,
+        link_fixture.snapshot,
+        domain="project",
+        page_id="project/concept/legacy",
+    )
+    assert len(links) == 1
+    assert links[0]["selector_kind"] == "symbol"
+    assert links[0]["source"] == "pkg.service.Service.run"
+
+    malformed_code = (
+        "---\n"
+        "type: concept\n"
+        "code:\n"
+        "  files:\n"
+        "    - src/pkg/service.py\n"
+        "  files:\n"
+        "    - src/pkg/other.py\n"
+        "---\n"
+        "# Bad\n"
+    )
+    with pytest.raises(SelectorError):
+        resolve_selectors(malformed_code, link_fixture.snapshot)
