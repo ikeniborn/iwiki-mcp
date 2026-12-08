@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from types import MappingProxyType
 from typing import Iterator, Literal, Mapping, Protocol, Sequence
 
 from .canonical import (
     canonical_bytes_sha256,
     canonical_json_bytes,
-    canonical_sha256,
 )
 from .reader import CodeGraphReader as _CodeGraphReader
 
@@ -35,6 +35,7 @@ PublicationErrorCode = Literal[
     "invalid_cursor",
     "resume_limits_changed",
     "publication_quota_exceeded",
+    "statement_timeout",
 ]
 AdapterErrorCode = Literal[
     "invalid_config",
@@ -61,6 +62,7 @@ PUBLICATION_ERROR_CODES: tuple[PublicationErrorCode, ...] = (
     "invalid_cursor",
     "resume_limits_changed",
     "publication_quota_exceeded",
+    "statement_timeout",
 )
 ADAPTER_ERROR_CODES: tuple[AdapterErrorCode, ...] = (
     "invalid_config",
@@ -231,6 +233,25 @@ def quota_resource(reply: Mapping[str, object]) -> str | None:
     return None
 
 
+_CLI_DETAIL_ERROR_CODES: frozenset[str] = frozenset({
+    "statement_timeout",
+    "invalid_batch",
+    "snapshot_incomplete",
+    "markdown_unavailable",
+    "invalid_attempt",
+    "unsupported_storage",
+    "rebuild_failed",
+})
+
+
+def safe_publication_failure_code(reply: Mapping[str, object]) -> str | None:
+    """Return an allowlisted safe diagnostic code from a server failure reply."""
+    code = reply.get("code") or reply.get("error")
+    if isinstance(code, str) and code in _CLI_DETAIL_ERROR_CODES:
+        return code
+    return None
+
+
 def header_payload(header: SnapshotHeader) -> dict[str, object]:
     """Return the portable header mapping shared by every publication target."""
     return {
@@ -274,11 +295,32 @@ def _canonical_rows(
     return {kind: _projected_rows(kind, rows[kind]) for kind in _ROW_KINDS}
 
 
+_REVISION_HASH_CHUNK_ROWS = 1000
+
+
 def graph_payload_revision(
     rows: Mapping[RowKind, Sequence[Mapping[str, object]]],
 ) -> str:
     """Hash the complete safe graph payload with stable table row ordering."""
-    return canonical_sha256(_canonical_rows(rows), prefix=True)
+    if not isinstance(rows, Mapping) or set(rows) != set(_ROW_KINDS):
+        raise ValueError("snapshot rows must contain the four row kinds")
+    digest = hashlib.sha256()
+    digest.update(b"{")
+    for kind_index, kind in enumerate(sorted(_ROW_KINDS)):
+        if kind_index:
+            digest.update(b",")
+        digest.update(f'"{kind}":['.encode("ascii"))
+        projected = _projected_rows(kind, rows[kind])
+        for start in range(0, len(projected), _REVISION_HASH_CHUNK_ROWS):
+            if start:
+                digest.update(b",")
+            chunk = canonical_json_bytes(
+                projected[start:start + _REVISION_HASH_CHUNK_ROWS]
+            )
+            digest.update(chunk[1:-1])
+        digest.update(b"]")
+    digest.update(b"}")
+    return f"sha256:{digest.hexdigest()}"
 
 
 def _batch(

@@ -34,13 +34,19 @@ _SIGNATURE_POLICY_REVISION = 1
 
 class CodeGraphResumeError(Exception):
     def __init__(
-        self, code: str, *, publish_mode: str | None = "mcp", quota_resource: str | None = None,
+        self,
+        code: str,
+        *,
+        publish_mode: str | None = "mcp",
+        quota_resource: str | None = None,
+        detail_code: str | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.exit_code = 2 if code in ("invalid_config", "resume_incompatible") else 1
         self.publish_mode = publish_mode
         self.quota_resource = quota_resource
+        self.detail_code = detail_code
 
 
 def _invalid():

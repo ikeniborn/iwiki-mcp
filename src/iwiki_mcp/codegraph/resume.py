@@ -9,7 +9,12 @@ import time
 from .canonical import canonical_sha256
 from .checkpoint import CodeGraphResumeError
 from .indexer import BuildControl
-from .publication import PublicationSession, SnapshotHeader, quota_resource
+from .publication import (
+    PublicationSession,
+    SnapshotHeader,
+    quota_resource,
+    safe_publication_failure_code,
+)
 
 
 class ResumeProgress:
@@ -75,7 +80,9 @@ def require_response(reply):
         "scope_mismatch": "resume_target_mismatch",
         "binding_not_selected": "resume_target_mismatch",
     }
-    raise CodeGraphResumeError(errors.get(code, "resume_failed"))
+    mapped = errors.get(code, "resume_failed")
+    detail = safe_publication_failure_code(reply) if mapped == "resume_failed" else None
+    raise CodeGraphResumeError(mapped, detail_code=detail)
 
 
 def transfer(pin, publisher, progress):
@@ -170,5 +177,8 @@ def transfer(pin, publisher, progress):
     result = publisher.finalize(session)
     require_response(result)
     if result.get("state") != "ready":
-        raise CodeGraphResumeError("resume_failed")
+        raise CodeGraphResumeError(
+            "resume_failed",
+            detail_code=safe_publication_failure_code(result),
+        )
     pin.complete(result.get("snapshot_revision"))

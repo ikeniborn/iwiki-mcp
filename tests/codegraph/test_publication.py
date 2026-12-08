@@ -13,8 +13,10 @@ from iwiki_mcp.codegraph.publication import (
     PublicationSession,
     SnapshotBatch,
     SnapshotHeader,
+    _canonical_rows,
     graph_payload_revision,
     iter_snapshot_batches,
+    safe_publication_failure_code,
 )
 from iwiki_mcp.codegraph.reader import CodeGraphReader
 from iwiki_mcp.codegraph.store import _snapshot_revision
@@ -388,6 +390,7 @@ def test_publication_contract_values_are_closed_and_immutable():
         "invalid_cursor",
         "resume_limits_changed",
         "publication_quota_exceeded",
+        "statement_timeout",
     )
     assert ADAPTER_ERROR_CODES == (
         "invalid_config",
@@ -515,3 +518,48 @@ def test_publication_session_batch_limits_can_be_set():
 
     assert session.max_batch_rows == 250
     assert session.max_batch_bytes == 500_000
+
+
+def test_streamed_graph_payload_revision_matches_canonical_rows_digest():
+    rows = {
+        "repositories": [{"repository_id": "docs", "git_commit": "a" * 40, "extra": "drop"}],
+        "files": [
+            {"file_id": f"py:file:{idx:04x}", "repository_id": "docs", "path": f"src/f{idx}.py"}
+            for idx in reversed(range(1005))
+        ],
+        "symbols": [
+            {
+                "symbol_id": "py:symbol:2",
+                "file_id": "py:file:0000",
+                "qualified_name": "pkg.βeta",
+            },
+            {
+                "symbol_id": "py:symbol:1",
+                "file_id": "py:file:0000",
+                "qualified_name": "pkg.αlpha",
+            },
+        ],
+        "relations": [],
+    }
+    assert graph_payload_revision(rows) == canonical_sha256(_canonical_rows(rows), prefix=True)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"error": "statement_timeout", "retryable": True}, "statement_timeout"),
+        ({"error": "code graph rebuild failed", "code": "rebuild_failed"}, "rebuild_failed"),
+        ({"error": "markdown_unavailable"}, "markdown_unavailable"),
+        ({"error": "snapshot_incomplete"}, "snapshot_incomplete"),
+        ({"error": "invalid_batch"}, "invalid_batch"),
+        ({"error": "invalid_attempt"}, "invalid_attempt"),
+        ({"error": "unsupported_storage"}, "unsupported_storage"),
+        ({"error": "busy"}, None),
+        ({"error": "unauthorized"}, None),
+        ({"error": "publication_quota_exceeded", "resource": "sessions"}, None),
+        ({"error": "secret /private/path SELECT 1"}, None),
+        ({}, None),
+    ],
+)
+def test_safe_publication_failure_code_filters_to_allowlist(reply, expected):
+    assert safe_publication_failure_code(reply) == expected

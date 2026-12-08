@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from typing import Any, ContextManager, Iterator
 
 import psycopg
@@ -24,6 +25,8 @@ from ..codegraph.context import (
 )
 from ..codegraph.linking import (
     MarkdownPageSnapshot,
+    SelectorError,
+    index_selector_snapshot,
     links_stale,
     markdown_revision,
     resolve_selectors,
@@ -50,9 +53,15 @@ from .store import validate_direct_principal
 
 LOGGER = logging.getLogger(__name__)
 
+_FILE_INSERT_BATCH_SIZE = 1000
+_SYMBOL_INSERT_BATCH_SIZE = 1000
 _RELATION_INSERT_BATCH_SIZE = 1000
+_WIKI_LINK_INSERT_BATCH_SIZE = 1000
+_MATERIALIZE_CHUNK_BYTES = 16 * 1024 * 1024
 _LOCK_NAMESPACE = 0x4957494B
 _LOCK_NOT_AVAILABLE = "55P03"
+_QUERY_CANCELED = "57014"
+_SQLSTATE_PATTERN = re.compile(r"^[0-9A-Z]{5}$")
 _ROW_KINDS = ("repositories", "files", "symbols", "relations")
 
 
@@ -78,6 +87,11 @@ _MARKDOWN_UNAVAILABLE = _error(
 )
 _BUSY = _error(
     "busy", "another publication holds this domain", retryable=True
+)
+_STATEMENT_TIMEOUT = _error(
+    "statement_timeout",
+    "a database statement timed out during publication; retry or inspect server diagnostics",
+    retryable=True,
 )
 _REVISION_MISMATCH = _error(
     "revision_mismatch", "rebuild the snapshot from the current graph payload"
@@ -127,10 +141,203 @@ def _report_publication_error(operation):
                 return dict(_EXPIRED)
             if error.sqlstate in {_LOCK_NOT_AVAILABLE, "40001", "40P01"}:
                 return dict(_BUSY)
+            if error.sqlstate == _QUERY_CANCELED:
+                return dict(_STATEMENT_TIMEOUT)
             if error.sqlstate == "42501":
                 return dict(_UNAUTHORIZED)
             raise
     return wrapped
+
+
+_FINALIZE_STAGES = frozenset({
+    "authorize",
+    "load_session",
+    "materialize",
+    "payload_revision",
+    "markdown_pages",
+    "derive_links",
+    "advisory_lock",
+    "preconditions",
+    "insert_files",
+    "insert_symbols",
+    "insert_relations",
+    "insert_wiki_links",
+    "activate_state",
+    "delete_batches",
+    "commit_deadline",
+    "commit",
+})
+_REFRESH_STAGES = frozenset({
+    "load_active",
+    "markdown_pages",
+    "snapshot_rows",
+    "derive_links",
+    "delete_wiki_links",
+    "insert_wiki_links",
+    "update_snapshot",
+    "commit",
+})
+_ALLOWED_OUTCOMES = frozenset({
+    "ready",
+    "missing_snapshot",
+    "unauthorized",
+    "session_expired",
+    "snapshot_incomplete",
+    "batch_conflict",
+    "snapshot_conflict",
+    "markdown_unavailable",
+    "busy",
+    "statement_timeout",
+    "revision_mismatch",
+    "invalid_batch",
+    "invalid_attempt",
+    "binding_not_selected",
+    "publication_quota_exceeded",
+    "failed",
+})
+
+
+def _allowlisted_sqlstate(exc: BaseException) -> str:
+    if isinstance(exc, psycopg.Error):
+        state = getattr(exc, "sqlstate", None)
+        if isinstance(state, str) and _SQLSTATE_PATTERN.fullmatch(state):
+            return state
+    return "none"
+
+
+def _classify_exception(exc: BaseException) -> str:
+    if isinstance(exc, _AttemptExpired):
+        return "session_expired"
+    if isinstance(exc, _InvalidRecoveryDeadline):
+        return "invalid_attempt"
+    if isinstance(exc, SelectorError):
+        return "selector_error"
+    if isinstance(exc, psycopg.Error):
+        state = _allowlisted_sqlstate(exc)
+        if state == _QUERY_CANCELED:
+            return "statement_timeout"
+        if state in {_LOCK_NOT_AVAILABLE, "40001", "40P01"}:
+            return "lock_or_serialization"
+        if state in {"IQ001", "IQ002"}:
+            return "publication_quota_exceeded"
+        if state == "IQ003":
+            return "session_expired"
+        if state == "42501":
+            return "insufficient_privilege"
+        if state.startswith("23"):
+            return "integrity_error"
+        if state.startswith("22"):
+            return "data_error"
+        if state.startswith("53"):
+            return "insufficient_resources"
+        if state.startswith("54"):
+            return "program_limit"
+        if state.startswith("57"):
+            return "operator_intervention"
+        if state.startswith("08"):
+            return "connection_error"
+        if isinstance(exc, psycopg.OperationalError):
+            return "operational_error"
+        return "database_error"
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return "payload_error"
+    if isinstance(exc, MemoryError):
+        return "memory_error"
+    return "unexpected_error"
+
+
+def _outcome_label(result: dict[str, object]) -> str:
+    candidate = result.get("error") or result.get("state")
+    if isinstance(candidate, str) and candidate in _ALLOWED_OUTCOMES:
+        return candidate
+    return "failed"
+
+
+class _StageMetrics:
+    """Operator-only safe timing and count telemetry for one graph operation."""
+
+    def __init__(self, allowed_stages: frozenset[str], initial_stage: str) -> None:
+        self._allowed = allowed_stages
+        self._started = time.monotonic()
+        self._stage_started = self._started
+        self.stage = initial_stage if initial_stage in allowed_stages else "authorize"
+        self.durations_ms: dict[str, int] = {}
+        self.counts: dict[str, int] = {}
+
+    def _close_stage(self, now: float) -> None:
+        elapsed = max(0, int((now - self._stage_started) * 1000))
+        self.durations_ms[self.stage] = self.durations_ms.get(self.stage, 0) + elapsed
+        self._stage_started = now
+
+    def enter(self, stage: str) -> None:
+        if stage not in self._allowed:
+            return
+        now = time.monotonic()
+        self._close_stage(now)
+        self.stage = stage
+
+    def set_counts(self, **counts: int) -> None:
+        for key, value in counts.items():
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                self.counts[key] = value
+
+    def _format_fields(self) -> str:
+        total_ms = max(0, int((time.monotonic() - self._started) * 1000))
+        parts = [f"total_ms={total_ms}"]
+        for key in (
+            "batches",
+            "staged_bytes",
+            "files",
+            "symbols",
+            "relations",
+            "pages",
+            "wiki_links",
+            "selector_errors",
+        ):
+            if key in self.counts:
+                parts.append(f"{key}={self.counts[key]}")
+        for stage in (
+            "materialize",
+            "payload_revision",
+            "markdown_pages",
+            "snapshot_rows",
+            "derive_links",
+            "advisory_lock",
+            "insert_files",
+            "insert_symbols",
+            "insert_relations",
+            "delete_wiki_links",
+            "insert_wiki_links",
+            "activate_state",
+            "delete_batches",
+            "update_snapshot",
+            "commit",
+        ):
+            if stage in self.durations_ms:
+                parts.append(f"{stage}_ms={self.durations_ms[stage]}")
+        return " ".join(parts)
+
+    def log_outcome(self, event: str, outcome: str) -> None:
+        self._close_stage(time.monotonic())
+        safe_outcome = outcome if outcome in _ALLOWED_OUTCOMES else "failed"
+        LOGGER.info(
+            "%s outcome=%s stage=%s %s",
+            event,
+            safe_outcome,
+            self.stage,
+            self._format_fields(),
+        )
+
+    def log_failure(self, event: str, exc: BaseException) -> None:
+        self._close_stage(time.monotonic())
+        LOGGER.error(
+            "%s outcome=failed stage=%s error_class=%s sqlstate=%s %s",
+            event,
+            self.stage,
+            _classify_exception(exc),
+            _allowlisted_sqlstate(exc),
+            self._format_fields(),
+        )
 
 
 def _receipt_cursor(key: str, session_id: str, kind: str, ordinal: int) -> str:
@@ -192,6 +399,7 @@ class PostgresCodeGraphStore:
         self.domain = domain
         self.owner_id = owner_id
         self._legacy_sessions_only = False
+        self._last_materialize_stats = (0, 0)
         self._lock_timeout_ms = lock_timeout_ms
         self._session_ttl_seconds = session_ttl_seconds
         self._staging_retention_seconds = staging_retention_seconds
@@ -684,71 +892,113 @@ class PostgresCodeGraphStore:
     def finalize(self, session: PublicationSession) -> dict[str, object]:
         """Activate one complete snapshot atomically or return an exact code."""
         claims = {"session_id": session.session_id}
-        with self._publication_transaction("finalize", claims) as (cursor, domain_id):
-            record = self._load_session(cursor, domain_id, session.session_id)
-            now = self._database_now(cursor)
-            if record is None:
-                return self._finalize_attempt(cursor, domain_id, session.session_id, now)
-            rejection = self._guard(record, now)
-            if rejection is not None:
-                return rejection
-            if record["state"] != "staging":
-                terminal = record["terminal_result"]
-                return dict(terminal) if terminal else dict(
-                    _SNAPSHOT_CONFLICT
-                )
-            rows, failure = self._materialize(
-                cursor, domain_id, session.session_id
-            )
-            if failure is not None:
-                return failure
-            header = self._header(cursor, domain_id, record["snapshot_id"])
-            if graph_payload_revision(rows) != header[
-                "graph_payload_revision"
-            ]:
-                return dict(_REVISION_MISMATCH)
-            pages = self._markdown_pages(cursor, domain_id)
-            if pages is None:
-                return dict(_MARKDOWN_UNAVAILABLE)
-            revision = markdown_revision(
-                tuple(
-                    MarkdownPageSnapshot(slug=slug, markdown=markdown)
-                    for _page_id, slug, markdown in pages
-                )
-            )
-            links = _derive_links(pages, rows, self.domain)
-            lock_id, _active = self._domain_state(cursor, domain_id)
-            cursor.execute(
-                "SELECT pg_advisory_xact_lock(%s, %s)",
-                (_LOCK_NAMESPACE, lock_id),
-            )
-            if self._active_revision(cursor, domain_id) != record[
-                "base_snapshot_revision"
-            ]:
-                return dict(_SNAPSHOT_CONFLICT)
-            if self._markdown_generation(cursor, domain_id) != record[
-                "captured_markdown_generation"
-            ]:
-                return dict(_SNAPSHOT_CONFLICT)
-            if record["recovery_deadline"] is not None:
-                rejection = self._guard(record, self._database_now(cursor))
-                if rejection is not None:
-                    return rejection
-            result = self._activate(
+        metrics = _StageMetrics(_FINALIZE_STAGES, "authorize")
+        try:
+            with self._publication_transaction("finalize", claims) as (
                 cursor,
                 domain_id,
-                session,
-                record,
-                rows,
-                header,
-                now,
-                revision,
-                links,
+            ):
+                result = self._finalize_in_transaction(
+                    cursor, domain_id, session, metrics
+                )
+                if result.get("state") == "ready":
+                    metrics.enter("commit")
+        except Exception as exc:
+            metrics.log_failure("code_graph_finalize", exc)
+            raise
+        metrics.log_outcome("code_graph_finalize", _outcome_label(result))
+        return result
+
+    def _finalize_in_transaction(
+        self,
+        cursor,
+        domain_id: int,
+        session: PublicationSession,
+        metrics: _StageMetrics,
+    ) -> dict[str, object]:
+        metrics.enter("load_session")
+        record = self._load_session(cursor, domain_id, session.session_id)
+        now = self._database_now(cursor)
+        if record is None:
+            return self._finalize_attempt(cursor, domain_id, session.session_id, now)
+        rejection = self._guard(record, now)
+        if rejection is not None:
+            return rejection
+        if record["state"] != "staging":
+            terminal = record["terminal_result"]
+            return dict(terminal) if terminal else dict(_SNAPSHOT_CONFLICT)
+        metrics.enter("materialize")
+        self._last_materialize_stats = (0, 0)
+        rows, failure = self._materialize(cursor, domain_id, session.session_id)
+        batch_count, staged_bytes = self._last_materialize_stats
+        metrics.set_counts(batches=batch_count, staged_bytes=staged_bytes)
+        if failure is not None:
+            return failure
+        metrics.set_counts(
+            files=len(rows["files"]),
+            symbols=len(rows["symbols"]),
+            relations=len(rows["relations"]),
+        )
+        metrics.enter("payload_revision")
+        header = self._header(cursor, domain_id, record["snapshot_id"])
+        if graph_payload_revision(rows) != header["graph_payload_revision"]:
+            return dict(_REVISION_MISMATCH)
+        metrics.enter("markdown_pages")
+        pages = self._markdown_pages(cursor, domain_id)
+        if pages is None:
+            return dict(_MARKDOWN_UNAVAILABLE)
+        metrics.set_counts(pages=len(pages))
+        revision = markdown_revision(
+            tuple(
+                MarkdownPageSnapshot(slug=slug, markdown=markdown)
+                for _page_id, slug, markdown in pages
             )
-            self._check_commit_deadline(
-                cursor, record["recovery_deadline"], record["lease_expires_at"]
-            )
-            return result
+        )
+        metrics.enter("derive_links")
+        selector_errors: list[int] = []
+        links = _derive_links(
+            pages, rows, self.domain, selector_errors=selector_errors
+        )
+        metrics.set_counts(
+            wiki_links=len(links),
+            selector_errors=selector_errors[0] if selector_errors else 0,
+        )
+        metrics.enter("advisory_lock")
+        lock_id, _active = self._domain_state(cursor, domain_id)
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (_LOCK_NAMESPACE, lock_id),
+        )
+        metrics.enter("preconditions")
+        if self._active_revision(cursor, domain_id) != record[
+            "base_snapshot_revision"
+        ]:
+            return dict(_SNAPSHOT_CONFLICT)
+        if self._markdown_generation(cursor, domain_id) != record[
+            "captured_markdown_generation"
+        ]:
+            return dict(_SNAPSHOT_CONFLICT)
+        if record["recovery_deadline"] is not None:
+            rejection = self._guard(record, self._database_now(cursor))
+            if rejection is not None:
+                return rejection
+        result = self._activate(
+            cursor,
+            domain_id,
+            session,
+            record,
+            rows,
+            header,
+            now,
+            revision,
+            links,
+            metrics=metrics,
+        )
+        metrics.enter("commit_deadline")
+        self._check_commit_deadline(
+            cursor, record["recovery_deadline"], record["lease_expires_at"]
+        )
+        return result
 
     def _finalize_attempt(self, cursor, domain_id, session_id, now):
         cursor.execute(
@@ -809,27 +1059,45 @@ class PostgresCodeGraphStore:
             return self._cleanup_staging(cursor, domain_id)
 
     def _snapshot_rows(self, cursor, domain_id: int, snapshot_id: str) -> dict:
-        """Rehydrate an activated snapshot into the shape derivation expects.
+        """Read only the fields link derivation requires for one active snapshot."""
+        cursor.execute(
+            "SELECT file_id, row_data->>'path' FROM iwiki.code_graph_files "
+            "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
+            (self.iwiki_id, domain_id, snapshot_id),
+        )
+        files = [
+            {"file_id": row[0], "path": row[1]}
+            for row in cursor.fetchall()
+            if row[1] is not None
+        ]
+        cursor.execute(
+            "SELECT symbol_id, row_data->>'qualified_name' "
+            "FROM iwiki.code_graph_symbols "
+            "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
+            (self.iwiki_id, domain_id, snapshot_id),
+        )
+        symbols = [
+            {"symbol_id": row[0], "qualified_name": row[1]}
+            for row in cursor.fetchall()
+            if row[1] is not None
+        ]
+        cursor.execute(
+            "SELECT relation_id, source_file_id, source_symbol_id "
+            "FROM iwiki.code_graph_relations "
+            "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
+            (self.iwiki_id, domain_id, snapshot_id),
+        )
+        relations = [
+            {
+                "relation_id": row[0],
+                "source_file_id": row[1],
+                "source_symbol_id": row[2],
+            }
+            for row in cursor.fetchall()
+        ]
+        return {"files": files, "symbols": symbols, "relations": relations}
 
-        `row_data` holds the canonical row a publication sent, so the rows read
-        back here are the rows that were derived from originally. Reading them
-        keeps one derivation implementation instead of a second one written in
-        SQL.
-        """
-        rows: dict[str, list[dict]] = {}
-        for kind, table in (
-            ("files", "code_graph_files"),
-            ("symbols", "code_graph_symbols"),
-            ("relations", "code_graph_relations"),
-        ):
-            cursor.execute(
-                f"SELECT row_data FROM iwiki.{table} "
-                "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
-                (self.iwiki_id, domain_id, snapshot_id),
-            )
-            rows[kind] = [row[0] for row in cursor.fetchall()]
-        return rows
-
+    @_report_publication_error
     def refresh_wiki_links(self) -> dict[str, object]:
         """Re-derive the active snapshot's Wiki links from current Markdown.
 
@@ -838,61 +1106,95 @@ class PostgresCodeGraphStore:
         revision change. Either the whole link set is replaced and the revision
         advances, or the transaction leaves everything untouched.
         """
-        with self._transaction() as cursor:
-            domain_id = self._domain_id(cursor)
-            cursor.execute(
-                "SELECT s.snapshot_id, s.snapshot_revision, "
-                "s.markdown_revision, s.markdown_generation "
-                "FROM iwiki.code_graph_domain_state d "
-                "JOIN iwiki.code_graph_snapshots s "
-                "ON s.iwiki_id = d.iwiki_id AND s.domain_id = d.domain_id "
-                "AND s.snapshot_id = d.active_snapshot_id "
-                "WHERE d.iwiki_id = %s AND d.domain_id = %s "
-                "AND s.state = 'ready'",
-                (self.iwiki_id, domain_id),
+        metrics = _StageMetrics(_REFRESH_STAGES, "load_active")
+        try:
+            with self._transaction() as cursor:
+                result = self._refresh_wiki_links_in_transaction(cursor, metrics)
+                if result.get("state") == "ready":
+                    metrics.enter("commit")
+        except Exception as exc:
+            metrics.log_failure("code_graph_refresh_links", exc)
+            raise
+        metrics.log_outcome("code_graph_refresh_links", _outcome_label(result))
+        return result
+
+    def _refresh_wiki_links_in_transaction(
+        self, cursor, metrics: _StageMetrics
+    ) -> dict[str, object]:
+        domain_id = self._domain_id(cursor)
+        cursor.execute(
+            "SELECT s.snapshot_id, s.snapshot_revision, "
+            "s.markdown_revision, s.markdown_generation "
+            "FROM iwiki.code_graph_domain_state d "
+            "JOIN iwiki.code_graph_snapshots s "
+            "ON s.iwiki_id = d.iwiki_id AND s.domain_id = d.domain_id "
+            "AND s.snapshot_id = d.active_snapshot_id "
+            "WHERE d.iwiki_id = %s AND d.domain_id = %s "
+            "AND s.state = 'ready'",
+            (self.iwiki_id, domain_id),
+        )
+        active = cursor.fetchone()
+        if active is None:
+            return {
+                "domain": self.domain,
+                "state": "missing_snapshot",
+                "hint": "publish a code graph snapshot for this domain",
+            }
+        snapshot_id, snapshot_revision, stored_revision, stored_token = active
+        metrics.enter("markdown_pages")
+        pages = self._markdown_pages(cursor, domain_id)
+        if pages is None:
+            return {"domain": self.domain, **dict(_MARKDOWN_UNAVAILABLE)}
+        metrics.set_counts(pages=len(pages))
+        generation = self._markdown_generation(cursor, domain_id)
+        revision = markdown_revision(
+            tuple(
+                MarkdownPageSnapshot(slug=slug, markdown=markdown)
+                for _page_id, slug, markdown in pages
             )
-            active = cursor.fetchone()
-            if active is None:
-                return {
-                    "domain": self.domain,
-                    "state": "missing_snapshot",
-                    "hint": "publish a code graph snapshot for this domain",
-                }
-            snapshot_id, snapshot_revision, stored_revision, stored_token = active
-            pages = self._markdown_pages(cursor, domain_id)
-            if pages is None:
-                return {"domain": self.domain, **dict(_MARKDOWN_UNAVAILABLE)}
-            generation = self._markdown_generation(cursor, domain_id)
-            revision = markdown_revision(
-                tuple(
-                    MarkdownPageSnapshot(slug=slug, markdown=markdown)
-                    for _page_id, slug, markdown in pages
-                )
-            )
-            links = _derive_links(
-                pages, self._snapshot_rows(cursor, domain_id, snapshot_id),
-                self.domain,
-            )
-            cursor.execute(
-                "DELETE FROM iwiki.code_graph_wiki_links "
-                "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
-                (self.iwiki_id, domain_id, snapshot_id),
-            )
-            _insert_wiki_links(
-                cursor, self.iwiki_id, domain_id, snapshot_id, links
-            )
-            cursor.execute(
-                "UPDATE iwiki.code_graph_snapshots "
-                "SET markdown_revision = %s, markdown_generation = %s "
-                "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
-                (
-                    revision,
-                    generation,
-                    self.iwiki_id,
-                    domain_id,
-                    snapshot_id,
-                ),
-            )
+        )
+        metrics.enter("snapshot_rows")
+        snapshot_rows = self._snapshot_rows(cursor, domain_id, snapshot_id)
+        metrics.set_counts(
+            files=len(snapshot_rows["files"]),
+            symbols=len(snapshot_rows["symbols"]),
+            relations=len(snapshot_rows["relations"]),
+        )
+        metrics.enter("derive_links")
+        selector_errors: list[int] = []
+        links = _derive_links(
+            pages,
+            snapshot_rows,
+            self.domain,
+            selector_errors=selector_errors,
+        )
+        metrics.set_counts(
+            wiki_links=len(links),
+            selector_errors=selector_errors[0] if selector_errors else 0,
+        )
+        metrics.enter("delete_wiki_links")
+        cursor.execute(
+            "DELETE FROM iwiki.code_graph_wiki_links "
+            "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
+            (self.iwiki_id, domain_id, snapshot_id),
+        )
+        metrics.enter("insert_wiki_links")
+        _insert_wiki_links(
+            cursor, self.iwiki_id, domain_id, snapshot_id, links
+        )
+        metrics.enter("update_snapshot")
+        cursor.execute(
+            "UPDATE iwiki.code_graph_snapshots "
+            "SET markdown_revision = %s, markdown_generation = %s "
+            "WHERE iwiki_id = %s AND domain_id = %s AND snapshot_id = %s",
+            (
+                revision,
+                generation,
+                self.iwiki_id,
+                domain_id,
+                snapshot_id,
+            ),
+        )
         return {
             "domain": self.domain,
             "state": "ready",
@@ -1171,24 +1473,6 @@ class PostgresCodeGraphStore:
 
     def _materialize(self, cursor, domain_id: int, session_id: str):
         cursor.execute(
-            "SELECT kind, ordinal, payload, row_count "
-            "FROM iwiki.code_graph_batches "
-            "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s "
-            "ORDER BY kind, ordinal",
-            (self.iwiki_id, domain_id, session_id),
-        )
-        collected: dict[str, list] = {kind: [] for kind in _ROW_KINDS}
-        ordinals: dict[str, list[int]] = {kind: [] for kind in _ROW_KINDS}
-        for kind, ordinal, payload, row_count in cursor.fetchall():
-            rows = json.loads(bytes(payload).decode("utf-8"))
-            if not isinstance(rows, list) or len(rows) != row_count:
-                return None, dict(_INVALID_BATCH)
-            collected[kind].extend(rows)
-            ordinals[kind].append(ordinal)
-        for kind in _ROW_KINDS:
-            if ordinals[kind] != list(range(len(ordinals[kind]))):
-                return None, dict(_INVALID_BATCH)
-        cursor.execute(
             "SELECT counts FROM iwiki.code_graph_snapshots s "
             "JOIN iwiki.code_graph_publication_sessions p "
             "ON p.iwiki_id = s.iwiki_id AND p.domain_id = s.domain_id "
@@ -1197,6 +1481,91 @@ class PostgresCodeGraphStore:
             (self.iwiki_id, domain_id, session_id),
         )
         expected = cursor.fetchone()[0]
+        cursor.execute(
+            "SELECT kind, ordinal, row_count, byte_count "
+            "FROM iwiki.code_graph_batches "
+            "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s "
+            "ORDER BY kind, ordinal",
+            (self.iwiki_id, domain_id, session_id),
+        )
+        manifest = cursor.fetchall()
+        ordinals: dict[str, list[int]] = {kind: [] for kind in _ROW_KINDS}
+        row_totals: dict[str, int] = {kind: 0 for kind in _ROW_KINDS}
+        by_kind: dict[str, list[tuple[int, int]]] = {kind: [] for kind in _ROW_KINDS}
+        total_bytes = 0
+        for kind, ordinal, row_count, byte_count in manifest:
+            if kind not in ordinals:
+                return None, dict(_INVALID_BATCH)
+            ordinals[kind].append(ordinal)
+            row_totals[kind] += row_count
+            by_kind[kind].append((ordinal, byte_count))
+            total_bytes += max(0, int(byte_count))
+        self._last_materialize_stats = (len(manifest), total_bytes)
+        for kind in _ROW_KINDS:
+            if ordinals[kind] != list(range(len(ordinals[kind]))):
+                return None, dict(_INVALID_BATCH)
+        if any(row_totals[kind] != expected[kind] for kind in _ROW_KINDS):
+            return None, dict(_INCOMPLETE)
+        collected: dict[str, list] = {kind: [] for kind in _ROW_KINDS}
+        if manifest and total_bytes <= _MATERIALIZE_CHUNK_BYTES:
+            cursor.execute(
+                "SELECT kind, ordinal, payload, row_count "
+                "FROM iwiki.code_graph_batches "
+                "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s "
+                "ORDER BY kind, ordinal",
+                (self.iwiki_id, domain_id, session_id),
+            )
+            fetched = cursor.fetchall()
+            if len(fetched) != len(manifest):
+                return None, dict(_INCOMPLETE)
+            for kind, _ordinal, payload, row_count in fetched:
+                rows = json.loads(bytes(payload))
+                if not isinstance(rows, list) or len(rows) != row_count:
+                    return None, dict(_INVALID_BATCH)
+                collected[kind].extend(rows)
+        elif manifest:
+            for kind in _ROW_KINDS:
+                entries = by_kind[kind]
+                index = 0
+                while index < len(entries):
+                    start_ord = entries[index][0]
+                    chunk_bytes = 0
+                    end_index = index
+                    while end_index < len(entries):
+                        batch_bytes = max(0, int(entries[end_index][1]))
+                        if (
+                            end_index > index
+                            and chunk_bytes + batch_bytes > _MATERIALIZE_CHUNK_BYTES
+                        ):
+                            break
+                        chunk_bytes += batch_bytes
+                        end_index += 1
+                    end_ord = entries[end_index - 1][0]
+                    expected_batches = end_index - index
+                    cursor.execute(
+                        "SELECT ordinal, payload, row_count "
+                        "FROM iwiki.code_graph_batches "
+                        "WHERE iwiki_id = %s AND domain_id = %s AND session_id = %s "
+                        "AND kind = %s AND ordinal BETWEEN %s AND %s "
+                        "ORDER BY ordinal",
+                        (
+                            self.iwiki_id,
+                            domain_id,
+                            session_id,
+                            kind,
+                            start_ord,
+                            end_ord,
+                        ),
+                    )
+                    fetched = cursor.fetchall()
+                    if len(fetched) != expected_batches:
+                        return None, dict(_INCOMPLETE)
+                    for _ordinal, payload, row_count in fetched:
+                        rows = json.loads(bytes(payload))
+                        if not isinstance(rows, list) or len(rows) != row_count:
+                            return None, dict(_INVALID_BATCH)
+                        collected[kind].extend(rows)
+                    index = end_index
         if any(len(collected[kind]) != expected[kind] for kind in _ROW_KINDS):
             return None, dict(_INCOMPLETE)
         failure = _validate_references(collected)
@@ -1215,6 +1584,8 @@ class PostgresCodeGraphStore:
         now,
         markdown_revision_value,
         links,
+        *,
+        metrics: _StageMetrics | None = None,
     ) -> dict[str, object]:
         snapshot_id = record["snapshot_id"]
         snapshot_revision = canonical_sha256(
@@ -1225,32 +1596,44 @@ class PostgresCodeGraphStore:
             },
             prefix=True,
         )
-        cursor.execute(
-            "INSERT INTO iwiki.code_graph_files "
-            "(iwiki_id, domain_id, snapshot_id, file_id, repository_id, "
-            "row_data) SELECT %s, %s, %s, row_data->>'file_id', "
-            "row_data->>'repository_id', row_data "
-            "FROM jsonb_array_elements(%s) AS payload(row_data)",
-            (
-                self.iwiki_id,
-                domain_id,
-                snapshot_id,
-                Jsonb(rows["files"]),
-            ),
-        )
-        cursor.execute(
-            "INSERT INTO iwiki.code_graph_symbols "
-            "(iwiki_id, domain_id, snapshot_id, symbol_id, file_id, "
-            "row_data) SELECT %s, %s, %s, row_data->>'symbol_id', "
-            "row_data->>'file_id', row_data "
-            "FROM jsonb_array_elements(%s) AS payload(row_data)",
-            (
-                self.iwiki_id,
-                domain_id,
-                snapshot_id,
-                Jsonb(rows["symbols"]),
-            ),
-        )
+        if metrics is not None:
+            metrics.enter("insert_files")
+        files = rows["files"]
+        for start in range(0, len(files), _FILE_INSERT_BATCH_SIZE):
+            batch = files[start:start + _FILE_INSERT_BATCH_SIZE]
+            cursor.execute(
+                "INSERT INTO iwiki.code_graph_files "
+                "(iwiki_id, domain_id, snapshot_id, file_id, repository_id, "
+                "row_data) SELECT %s, %s, %s, row_data->>'file_id', "
+                "row_data->>'repository_id', row_data "
+                "FROM jsonb_array_elements(%s) AS payload(row_data)",
+                (
+                    self.iwiki_id,
+                    domain_id,
+                    snapshot_id,
+                    Jsonb(batch),
+                ),
+            )
+        if metrics is not None:
+            metrics.enter("insert_symbols")
+        symbols = rows["symbols"]
+        for start in range(0, len(symbols), _SYMBOL_INSERT_BATCH_SIZE):
+            batch = symbols[start:start + _SYMBOL_INSERT_BATCH_SIZE]
+            cursor.execute(
+                "INSERT INTO iwiki.code_graph_symbols "
+                "(iwiki_id, domain_id, snapshot_id, symbol_id, file_id, "
+                "row_data) SELECT %s, %s, %s, row_data->>'symbol_id', "
+                "row_data->>'file_id', row_data "
+                "FROM jsonb_array_elements(%s) AS payload(row_data)",
+                (
+                    self.iwiki_id,
+                    domain_id,
+                    snapshot_id,
+                    Jsonb(batch),
+                ),
+            )
+        if metrics is not None:
+            metrics.enter("insert_relations")
         relations = rows["relations"]
         for start in range(0, len(relations), _RELATION_INSERT_BATCH_SIZE):
             batch = relations[start:start + _RELATION_INSERT_BATCH_SIZE]
@@ -1269,7 +1652,11 @@ class PostgresCodeGraphStore:
                     Jsonb(batch),
                 ),
             )
+        if metrics is not None:
+            metrics.enter("insert_wiki_links")
         _insert_wiki_links(cursor, self.iwiki_id, domain_id, snapshot_id, links)
+        if metrics is not None:
+            metrics.enter("activate_state")
         cursor.execute(
             "UPDATE iwiki.code_graph_snapshots "
             "SET state = 'ready', snapshot_revision = %s, ready_at = %s, "
@@ -1312,6 +1699,8 @@ class PostgresCodeGraphStore:
                 session.session_id,
             ),
         )
+        if metrics is not None:
+            metrics.enter("delete_batches")
         self._delete_session_batches(cursor, domain_id, session.session_id)
         return result
 
@@ -2326,9 +2715,16 @@ FROM files WHERE repository_id = %s AND file_id = %s""",
         }
 
 
-def _derive_links(pages, rows, domain: str) -> list[dict[str, object]]:
+def _derive_links(
+    pages,
+    rows,
+    domain: str,
+    *,
+    selector_errors: list[int] | None = None,
+) -> list[dict[str, object]]:
     """Resolve target page selectors against the staged graph snapshot."""
     snapshot = {"files": rows["files"], "symbols": rows["symbols"]}
+    snapshot_index = index_selector_snapshot(snapshot)
     relations_by_symbol: dict[str, list[str]] = {}
     relations_by_file: dict[str, list[str]] = {}
     for relation in rows["relations"]:
@@ -2340,10 +2736,20 @@ def _derive_links(pages, rows, domain: str) -> list[dict[str, object]]:
             str(relation["source_file_id"]), []
         ).append(relation_id)
     derived: list[dict[str, object]] = []
+    skipped = 0
     for page_id, slug, markdown in pages:
-        for link in resolve_selectors(
-            markdown, snapshot, domain=domain, page_id=slug
-        ):
+        try:
+            resolved = resolve_selectors(
+                markdown,
+                snapshot,
+                domain=domain,
+                page_id=slug,
+                snapshot_index=snapshot_index,
+            )
+        except SelectorError:
+            skipped += 1
+            continue
+        for link in resolved:
             symbol_id = link.get("symbol_id")
             file_id = link.get("file_id")
             candidates = (
@@ -2368,20 +2774,24 @@ def _derive_links(pages, rows, domain: str) -> list[dict[str, object]]:
                         },
                     }
                 )
+    if selector_errors is not None:
+        selector_errors.append(skipped)
     return derived
 
 
 def _insert_wiki_links(cursor, iwiki_id: str, domain_id: int, snapshot_id, links):
-    """Insert one derived link set as a single command, like the graph rows."""
+    """Insert derived Wiki links in bounded set-based batches."""
     if not links:
         return
-    cursor.execute(
-        "INSERT INTO iwiki.code_graph_wiki_links "
-        "(iwiki_id, domain_id, snapshot_id, relation_id, page_id, "
-        "selector, provenance) SELECT %s, %s, %s, "
-        "row_data->>'relation_id', (row_data->>'page_id')::bigint, "
-        "row_data->'selector', row_data->'provenance' "
-        "FROM jsonb_array_elements(%s) AS payload(row_data) "
-        "ON CONFLICT DO NOTHING",
-        (iwiki_id, domain_id, snapshot_id, Jsonb(links)),
-    )
+    for start in range(0, len(links), _WIKI_LINK_INSERT_BATCH_SIZE):
+        batch = links[start:start + _WIKI_LINK_INSERT_BATCH_SIZE]
+        cursor.execute(
+            "INSERT INTO iwiki.code_graph_wiki_links "
+            "(iwiki_id, domain_id, snapshot_id, relation_id, page_id, "
+            "selector, provenance) SELECT %s, %s, %s, "
+            "row_data->>'relation_id', (row_data->>'page_id')::bigint, "
+            "row_data->'selector', row_data->'provenance' "
+            "FROM jsonb_array_elements(%s) AS payload(row_data) "
+            "ON CONFLICT DO NOTHING",
+            (iwiki_id, domain_id, snapshot_id, Jsonb(batch)),
+        )
