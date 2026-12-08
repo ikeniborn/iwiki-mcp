@@ -1787,22 +1787,37 @@ def test_finalize_wiki_link_timeout_rolls_back_and_same_upload_retries(pg_graph,
 
 
 def test_finalize_and_refresh_tolerate_invalid_selector_and_legacy_yaml_pages(pg_graph):
+    import psycopg
+
     pg_graph.write_markdown_page("architecture", _selector_page("pkg.module_0.run"))
-    pg_graph.write_markdown_page(
-        "legacy",
-        "---\ntype: concept\ntitle: Legacy: unquoted colon\n---\n# Legacy\n\n## Body\ntext\n",
-    )
-    pg_graph.write_markdown_page(
-        "broken-selector",
-        "---\ntype: concept\ntitle: Broken\ncode:\n  unknown:\n    - x\n---\n# Broken\n\n"
-        "## Body\ntext\n",
-    )
+    pg_graph.write_markdown_page("legacy", "# Legacy\n\n## Body\ntext\n")
+    pg_graph.write_markdown_page("broken-selector", "# Broken\n\n## Body\ntext\n")
+    # Seed legacy/broken frontmatter directly in iwiki.pages to simulate rows
+    # written before strict write-time frontmatter validation.
+    with psycopg.connect(pg_graph.admin_dsn, autocommit=True) as connection:
+        for slug, raw_markdown in (
+            (
+                "legacy",
+                "---\ntype: concept\ntitle: Legacy: unquoted colon\ncode:\n"
+                "  files:\n    - src/pkg/module_0.py\n---\n# Legacy\n\n## Body\ntext\n",
+            ),
+            (
+                "broken-selector",
+                "---\ntype: concept\ntitle: Broken\ncode:\n  unknown:\n"
+                "    - x\n---\n# Broken\n\n## Body\ntext\n",
+            ),
+        ):
+            connection.execute(
+                "UPDATE iwiki.pages SET markdown = %s "
+                "WHERE iwiki_id = %s AND domain_id = %s AND slug = %s",
+                (raw_markdown, pg_graph.iwiki_id, pg_graph._domain_id(), slug),
+            )
 
     ready = pg_graph.finalize(pg_graph.complete_session())
     assert ready["state"] == "ready"
-    assert ready["wiki_links"] == 1
+    assert ready["wiki_links"] == 2
 
     refreshed = pg_graph.store.refresh_wiki_links()
     assert refreshed["state"] == "ready"
-    assert refreshed["wiki_links"] == 1
+    assert refreshed["wiki_links"] == 2
     assert refreshed["wiki_links_stale"] is False
