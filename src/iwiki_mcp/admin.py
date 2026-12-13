@@ -932,7 +932,8 @@ class AdminService:
                     )
                 if hosted_principal is not None or tokens:
                     cursor.execute(
-                        "SELECT active FROM iwiki.iwikis WHERE iwiki_id = %s",
+                        "SELECT active FROM iwiki.iwikis "
+                        "WHERE iwiki_id = %s FOR SHARE",
                         (iwiki_id,),
                     )
                     wiki_row = cursor.fetchone()

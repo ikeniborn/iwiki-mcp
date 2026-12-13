@@ -1073,6 +1073,68 @@ def test_direct_runtime_principal_has_no_token_or_domain_creation_privileges(
                     (hosted_role,) * 5,
                 )
                 assert cursor.fetchone() == (True, True, True, True, True)
+
+        # Cross-wiki runtime mismatch must be rejected in both replace and
+        # additive modes so role-global SQL privileges cannot be revoked from a
+        # live hosted role or granted to a direct role.
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=hosted_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="direct",
+            )
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=direct_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="hosted",
+            )
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=direct_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="hosted",
+                additive=True,
+            )
+
+        with psycopg.connect(auth_store.dsn) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT has_table_privilege(%s, 'iwiki.tokens', 'SELECT'), "
+                    "has_table_privilege(%s, 'iwiki.tokens', 'SELECT')",
+                    (hosted_role, direct_role),
+                )
+                assert cursor.fetchone() == (True, False)
+
+        # Single-wiki role conversion (additive=False) still succeeds and
+        # revokes hosted-only SQL privileges when switched to direct.
+        provision_runtime_grant(
+            auth_store.dsn,
+            principal=hosted_role,
+            iwiki_id="wiki-a",
+            read_domains=["docs"],
+            write_domains=["docs"],
+            runtime="direct",
+            additive=False,
+        )
+        with psycopg.connect(auth_store.dsn) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT has_table_privilege(%s, 'iwiki.tokens', 'SELECT'), "
+                    "has_function_privilege(%s, "
+                    "'iwiki.create_domain_for_principal(text,text)', 'EXECUTE')",
+                    (hosted_role, hosted_role),
+                )
+                assert cursor.fetchone() == (False, False)
     finally:
         drop_runtime_role(auth_store.dsn, direct_role)
         drop_runtime_role(auth_store.dsn, hosted_role)

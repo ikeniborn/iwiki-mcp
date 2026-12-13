@@ -155,13 +155,19 @@ def _validate_runtime_principal_assignment(
             raise ValueError("publication pair cannot receive this runtime grant")
     if additive:
         cursor.execute(
-            "SELECT DISTINCT runtime FROM iwiki.database_principal_domain_grants "
-            "WHERE principal = %s AND iwiki_id = %s",
+            "SELECT runtime FROM iwiki.database_principal_domain_grants "
+            "WHERE principal = %s FOR UPDATE",
+            (principal,),
+        )
+    else:
+        cursor.execute(
+            "SELECT runtime FROM iwiki.database_principal_domain_grants "
+            "WHERE principal = %s AND iwiki_id <> %s FOR UPDATE",
             (principal, iwiki_id),
         )
-        existing_runtimes = {row[0] for row in cursor.fetchall()}
-        if existing_runtimes and existing_runtimes != {runtime}:
-            raise ValueError("principal runtime differs from existing wiki grants")
+    existing_runtimes = {row[0] for row in cursor.fetchall()}
+    if existing_runtimes and existing_runtimes != {runtime}:
+        raise ValueError("principal runtime differs from existing grants")
 
 
 def _grant_runtime_sql_privileges(cursor, principal: str, runtime: str) -> None:
