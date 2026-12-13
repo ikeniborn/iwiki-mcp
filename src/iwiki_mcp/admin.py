@@ -47,7 +47,9 @@ from .postgres.publication_admin import (
 )
 from .postgres.store import (
     PostgresStore,
+    _grant_runtime_sql_privileges,
     _validate_identifier,
+    _validate_runtime_principal_assignment,
     inspect_runtime_principal,
     provision_runtime_grant,
     require_hosted_principal,
@@ -146,6 +148,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config(domain_create)
     domain_create.add_argument("--iwiki", required=True)
     domain_create.add_argument("--domain", required=True)
+    domain_create.add_argument("--hosted-principal")
+    domain_create.add_argument("--grant-token", action="append", default=[])
+    domain_create.add_argument("--manage-grants", action="store_true")
+    domain_create.add_argument("--json", action="store_true")
 
     token = commands.add_parser("token")
     token_commands = token.add_subparsers(
@@ -178,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     principal_grant.add_argument("--read-domain", action="append", required=True)
     principal_grant.add_argument("--write-domain", action="append", default=[])
     principal_grant.add_argument("--runtime", choices=("hosted", "direct"), required=True)
+    principal_grant.add_argument("--additive", action="store_true")
     principal_grant.add_argument("--json", action="store_true")
     publication_pair = principal_commands.add_parser("publication-pair")
     _add_config(publication_pair)
@@ -230,6 +237,22 @@ def build_parser() -> argparse.ArgumentParser:
         state = action.add_mutually_exclusive_group(required=True)
         state.add_argument("--enabled", action="store_true")
         state.add_argument("--disabled", action="store_true")
+
+    token_set_grant = token_commands.add_parser("set-domain-grant")
+    _add_config(token_set_grant)
+    token_set_grant.add_argument("--iwiki", required=True)
+    token_set_grant.add_argument("--token-id", required=True)
+    token_set_grant.add_argument("--domain", required=True)
+    token_set_grant.add_argument("--hosted-principal", required=True)
+    token_set_grant.add_argument("--read-only", action="store_true")
+    token_set_grant.add_argument("--json", action="store_true")
+
+    token_revoke_grant = token_commands.add_parser("revoke-domain-grant")
+    _add_config(token_revoke_grant)
+    token_revoke_grant.add_argument("--iwiki", required=True)
+    token_revoke_grant.add_argument("--token-id", required=True)
+    token_revoke_grant.add_argument("--domain", required=True)
+    token_revoke_grant.add_argument("--json", action="store_true")
     return parser
 
 
@@ -881,19 +904,91 @@ class AdminService:
                     raise ValueError("wiki not found")
         return {"iwiki": iwiki_id, "active": active}
 
-    def create_domain(self, iwiki_id: str, domain: str) -> dict:
+    def create_domain(
+        self,
+        iwiki_id: str,
+        domain: str,
+        *,
+        hosted_principal: str | None = None,
+        grant_tokens: list[str] | None = None,
+        manage_grants: bool = False,
+    ) -> dict:
         iwiki_id = _validate_identifier(iwiki_id, "iwiki id")
         domain = _domain_identifier(domain)
+        tokens = tuple(dict.fromkeys(grant_tokens or ()))
+        if manage_grants and not tokens:
+            raise ValueError("--manage-grants requires at least one --grant-token")
+        if tokens and not hosted_principal:
+            raise ValueError("--grant-token requires --hosted-principal")
         with psycopg.connect(self.dsn) as connection:
             with connection.cursor() as cursor:
+                if hosted_principal is not None:
+                    _validate_runtime_principal_assignment(
+                        cursor,
+                        principal=hosted_principal,
+                        iwiki_id=iwiki_id,
+                        runtime="hosted",
+                        additive=True,
+                    )
+                if hosted_principal is not None or tokens:
+                    cursor.execute(
+                        "SELECT active FROM iwiki.iwikis WHERE iwiki_id = %s",
+                        (iwiki_id,),
+                    )
+                    wiki_row = cursor.fetchone()
+                    if wiki_row is None or not wiki_row[0]:
+                        raise ValueError("active wiki not found")
+                if tokens:
+                    cursor.execute(
+                        "SELECT token_id FROM iwiki.tokens "
+                        "WHERE iwiki_id = %s AND token_id = ANY(%s) "
+                        "AND revoked_at IS NULL FOR UPDATE",
+                        (iwiki_id, list(tokens)),
+                    )
+                    active_tokens = {row[0] for row in cursor.fetchall()}
+                    if active_tokens != set(tokens):
+                        raise ValueError("active token not found")
                 cursor.execute(
                     "INSERT INTO iwiki.domains (iwiki_id, slug) "
-                    "VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING slug",
+                    "VALUES (%s, %s) ON CONFLICT DO NOTHING "
+                    "RETURNING domain_id, slug",
                     (iwiki_id, domain),
                 )
-                if cursor.fetchone() is None:
+                row = cursor.fetchone()
+                if row is None:
                     raise ValueError("wiki not found or domain already exists")
-        return {"iwiki": iwiki_id, "created": domain}
+                domain_id = row[0]
+                if hosted_principal is not None:
+                    cursor.execute(
+                        "INSERT INTO iwiki.database_principal_domain_grants "
+                        "(principal, iwiki_id, domain_id, runtime, can_read, can_write) "
+                        "VALUES (%s, %s, %s, 'hosted', true, true) "
+                        "ON CONFLICT (principal, iwiki_id, domain_id) "
+                        "DO UPDATE SET runtime = 'hosted', can_read = true, can_write = true",
+                        (hosted_principal, iwiki_id, domain_id),
+                    )
+                    _grant_runtime_sql_privileges(cursor, hosted_principal, "hosted")
+                for token_id in tokens:
+                    cursor.execute(
+                        "INSERT INTO iwiki.token_domain_grants "
+                        "(iwiki_id, token_id, domain_id, can_read, can_write) "
+                        "VALUES (%s, %s, %s, true, true)",
+                        (iwiki_id, token_id, domain_id),
+                    )
+                    if manage_grants:
+                        cursor.execute(
+                            "INSERT INTO iwiki.token_domain_management_grants "
+                            "(iwiki_id, token_id, domain_id, can_manage_grants) "
+                            "VALUES (%s, %s, %s, true)",
+                            (iwiki_id, token_id, domain_id),
+                        )
+        result: dict[str, object] = {"iwiki": iwiki_id, "created": domain}
+        if hosted_principal is not None:
+            result["hosted_principal"] = hosted_principal
+        if tokens:
+            result["granted_tokens"] = list(tokens)
+            result["manage_grants"] = manage_grants
+        return result
 
     def grant_principal(
         self,
@@ -902,6 +997,8 @@ class AdminService:
         read_domains: list[str],
         write_domains: list[str],
         runtime: str,
+        *,
+        additive: bool = False,
     ) -> dict:
         return provision_runtime_grant(
             self.dsn,
@@ -910,6 +1007,45 @@ class AdminService:
             read_domains=read_domains,
             write_domains=write_domains,
             runtime=runtime,
+            additive=additive,
+        )
+
+    def set_token_domain_grant(
+        self,
+        iwiki_id: str,
+        token_id: str,
+        domain: str,
+        *,
+        hosted_principal: str,
+        read_only: bool = False,
+    ) -> dict:
+        iwiki_id = _validate_identifier(iwiki_id, "iwiki id")
+        domain = _domain_identifier(domain)
+        require_hosted_principal(
+            self.dsn,
+            principal=hosted_principal,
+            iwiki_id=iwiki_id,
+            read_domains=[domain],
+            write_domains=[] if read_only else [domain],
+        )
+        return self.auth.admin_set_domain_grant(
+            iwiki_id,
+            token_id,
+            domain,
+            can_read=True,
+            can_write=not read_only,
+        )
+
+    def revoke_token_domain_grant(
+        self,
+        iwiki_id: str,
+        token_id: str,
+        domain: str,
+    ) -> dict:
+        return self.auth.admin_revoke_domain_grant(
+            _validate_identifier(iwiki_id, "iwiki id"),
+            token_id,
+            _domain_identifier(domain),
         )
 
     def create_token(
@@ -1044,7 +1180,13 @@ def _dispatch(args, service: AdminService):
         if args.base_command == "export-git":
             return service.export_git(args.iwiki, args.path, dry_run=args.dry_run)
     if args.command == "domain" and args.domain_command == "create":
-        return service.create_domain(args.iwiki, args.domain)
+        return service.create_domain(
+            args.iwiki,
+            args.domain,
+            hosted_principal=args.hosted_principal,
+            grant_tokens=args.grant_token,
+            manage_grants=args.manage_grants,
+        )
     if args.command == "token":
         if args.token_command == "create":
             return service.create_token(
@@ -1072,6 +1214,20 @@ def _dispatch(args, service: AdminService):
                 args.domain,
                 args.enabled,
             )
+        if args.token_command == "set-domain-grant":
+            return service.set_token_domain_grant(
+                args.iwiki,
+                args.token_id,
+                args.domain,
+                hosted_principal=args.hosted_principal,
+                read_only=args.read_only,
+            )
+        if args.token_command == "revoke-domain-grant":
+            return service.revoke_token_domain_grant(
+                args.iwiki,
+                args.token_id,
+                args.domain,
+            )
     if args.command == "principal":
         if args.principal_command == "grant":
             return service.grant_principal(
@@ -1080,6 +1236,7 @@ def _dispatch(args, service: AdminService):
                 args.read_domain,
                 args.write_domain,
                 args.runtime,
+                additive=args.additive,
             )
         if args.principal_command == "publication-pair":
             from .postgres.publication_roles import provision_publication_pair

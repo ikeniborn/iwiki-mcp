@@ -249,14 +249,16 @@ async def _send_tool_access_denied(
     *,
     reason: str | None = None,
     binding_source: str | None = None,
+    can_create_domain: bool | None = None,
 ) -> None:
     """JSON-RPC error for a `tools/call` denied at the authorization gate
     (`_authorize_tool`), matching the `access_denied` code/hint the tool
     handlers themselves return via `@_safe` for the same condition.
 
-    `reason` and `binding_source` describe the refused caller's own binding
-    and never the wiki's contents, so the hint stays deliberately vague while
-    the caller can still tell a lost session binding from a real refusal."""
+    `reason`, `binding_source`, and `can_create_domain` describe the refused
+    caller's own binding and never the wiki's contents, so the hint stays
+    deliberately vague while the caller can still tell a lost session binding
+    or an unprovisioned domain it may create from a real refusal."""
     data: dict[str, Any] = {
         "hint": "the authenticated context does not allow this operation"
     }
@@ -264,6 +266,8 @@ async def _send_tool_access_denied(
         data["reason"] = reason
     if binding_source is not None:
         data["binding_source"] = binding_source
+    if reason == "domain_not_granted" and can_create_domain:
+        data["can_create_domain"] = True
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -687,6 +691,7 @@ class AuthenticatedMCPMiddleware:
                             _request_id(request_json),
                             reason=exc.reason,
                             binding_source=state.binding_source(),
+                            can_create_domain=context.can_create_domain,
                         )
                         return
                     iterator = iter(messages)

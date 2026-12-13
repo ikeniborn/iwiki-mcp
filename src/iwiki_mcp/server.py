@@ -945,6 +945,12 @@ def wiki_status() -> dict:
         }
         if _SESSION_BINDING.get() is None:
             result["project_dir"] = bind.project_dir
+        else:
+            auth_context = _request_auth_context()
+            if auth_context is not None:
+                result["can_create_domain"] = bool(
+                    auth_context.can_create_domain
+                )
         result.update(_hosted_binding_provenance())
         result["specifications"] = {
             "domains": [
@@ -5241,6 +5247,16 @@ def wiki_index(domain: str | None = None) -> dict:
 
 @_safe
 def wiki_create_domain(name: str) -> dict:
+    """Create a new wiki domain and, on hosted PostgreSQL, grant access to the caller.
+
+    On hosted PostgreSQL (`streamable-http`), requires token `can_create_domain`
+    authority and atomically creates the domain, grants the hosted database
+    principal, grants the calling token read/write and grant-management rights,
+    and expands the current session scope (setting `primary` to the new domain).
+    Retries by the creator are idempotent; existing domains owned by another
+    token are refused with `domain_not_owned`. On Git storage, creates an empty
+    domain directory and commits it.
+    """
     bind = _resolved_binding()
     if _is_postgres(bind):
         session = _SESSION_BINDING.get()

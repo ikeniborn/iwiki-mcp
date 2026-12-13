@@ -24,8 +24,12 @@ iwiki-mcp base show --iwiki team-wiki
 iwiki-mcp base disable --iwiki team-wiki
 iwiki-mcp base enable --iwiki team-wiki
 iwiki-mcp domain create --iwiki team-wiki --domain backend
+iwiki-mcp domain create --iwiki team-wiki --domain backend --hosted-principal iwiki_hosted --grant-token replace-with-token-id --manage-grants --json
+iwiki-mcp principal grant --iwiki team-wiki --principal iwiki_hosted --runtime hosted --read-domain backend --write-domain backend --additive --json
 iwiki-mcp token list --iwiki team-wiki
 iwiki-mcp token set-create-domain --iwiki team-wiki --token-id replace-with-token-id --enabled
+iwiki-mcp token set-domain-grant --iwiki team-wiki --token-id replace-with-token-id --domain backend --hosted-principal iwiki_hosted --json
+iwiki-mcp token revoke-domain-grant --iwiki team-wiki --token-id replace-with-token-id --domain backend --json
 iwiki-mcp token set-domain-management --iwiki team-wiki --token-id replace-with-token-id --domain backend --enabled
 iwiki-mcp token revoke --token-id replace-with-token-id
 iwiki-mcp base import-git --iwiki team-wiki --path /srv/old-wiki --dry-run --json
@@ -88,7 +92,12 @@ iwiki-mcp domain create --config /opt/iwiki-mcp/admin-server.toml --iwiki team-w
 До регистрации создайте PostgreSQL login runtime-роли вне iwiki. Его пароль и runtime-
 конфигурация остаются отдельно от конфигурации владельца схемы. `principal grant` не
 создаёт роль и не принимает её пароль. Явно зарегистрируйте каждую runtime-роль и её
-доменные гранты, затем проверьте точную hosted-роль до выпуска любого токена.
+доменные гранты, затем проверьте точную hosted-роль до выпуска любого токена. Флаг
+`--additive` у `principal grant` добавляет домены без удаления существующих грантов роли
+в той же wiki, а `--hosted-principal` (и опционально `--grant-token` / `--manage-grants`)
+у `domain create` атомарно создаёт домен и выдаёт нужные гранты в одной транзакции.
+Роли `direct` получают только SQL-права на контент, code graph и спецификации — без прав
+на таблицы токенов и `create_domain_for_principal`.
 
 ```bash
 iwiki-mcp principal grant --config /opt/iwiki-mcp/admin-server.toml --iwiki team-wiki --principal iwiki_hosted --runtime hosted --read-domain backend --write-domain backend

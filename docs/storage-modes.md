@@ -199,15 +199,18 @@ The three grant tools return `unsupported_transport` with actual `storage` and
 `can_manage_grants` rows, returning `created`, `already_existed`, `domain`, and the
 complete effective session scope. Exact retries are idempotent.
 
-Bootstrap a project domain in this order: bind only the domains that already exist, call
-`wiki_create_domain(name)` — which expands the current session with the new domain and
-makes it the primary — then rebind the full project scope. Binding a scope that names a
-domain the wiki has not provisioned yet is refused by the gate with
+Bootstrap a project domain in this order: call `wiki_create_domain(name)` (either directly
+or after binding existing domains) — which atomically creates the domain, grants the
+hosted principal and caller read/write/manage rights, and expands the current session with
+the new domain as primary — then rebind the full project scope. Binding a scope that names
+a domain the wiki has not provisioned yet is refused by the gate with
 `reason: "domain_not_granted"`, because the authorization gate checks the requested scope
-against the token's current grants and a domain that does not exist grants nothing. That
-reason distinguishes a domain the caller may still create from a revoked grant. A token
-without `can_create_domain` is refused with `reason: "domain_creation_not_allowed"`, and a
-create-capable token naming a domain another token already owns gets the in-band
+against the token's current grants and a domain that does not exist grants nothing. When
+the calling token holds `can_create_domain`, that refusal payload also carries
+`can_create_domain: true` (and `wiki_status` reports `can_create_domain`), strictly
+reflecting the caller's own capability without revealing whether any domain exists. A
+token without `can_create_domain` is refused with `reason: "domain_creation_not_allowed"`,
+and a create-capable token naming a domain another token already owns gets the in-band
 `{"error":"access_denied","reason":"domain_not_owned"}`: `can_create_domain` provisions a
 new domain and never claims an existing one.
 

@@ -436,3 +436,13 @@ def test_agent_snippets_define_client_neutral_gwt_workflow():
         assert "repository search and executable tests" in normalized
         assert "test command, exit status, and repository revision" in normalized
         assert "task ledger" in normalized
+
+
+def test_authoring_rules_document_hosted_create_domain_and_bootstrap_order():
+    from iwiki_mcp.resources import AUTHORING_RULES
+
+    normalized = " ".join(AUTHORING_RULES.split())
+    assert "domain creation tools require Git storage" not in normalized
+    assert "Hosted PostgreSQL supports `wiki_create_domain(name)`" in normalized
+    assert "can_create_domain" in normalized
+    assert "domain_not_granted" in normalized

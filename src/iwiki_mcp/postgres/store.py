@@ -130,6 +130,142 @@ def validate_direct_principal(
     return None
 
 
+def _validate_runtime_principal_assignment(
+    cursor,
+    *,
+    principal: str,
+    iwiki_id: str,
+    runtime: str,
+    additive: bool,
+) -> None:
+    """Validate role shape, publication-pair rules, and additive runtime match."""
+    exists, invalid = _principal_shape(cursor, principal)
+    if not exists or invalid:
+        raise ValueError("invalid runtime principal")
+    cursor.execute("SELECT to_regclass('iwiki.publication_principals')")
+    if cursor.fetchone()[0] is not None:
+        cursor.execute("LOCK TABLE iwiki.publication_principals IN SHARE MODE")
+        cursor.execute(
+            "SELECT EXISTS (SELECT FROM iwiki.publication_principals "
+            "WHERE publisher=to_regrole(quote_ident(%s)) OR "
+            "(issuer=to_regrole(quote_ident(%s)) AND %s='direct'))",
+            (principal, principal, runtime),
+        )
+        if cursor.fetchone()[0]:
+            raise ValueError("publication pair cannot receive this runtime grant")
+    if additive:
+        cursor.execute(
+            "SELECT DISTINCT runtime FROM iwiki.database_principal_domain_grants "
+            "WHERE principal = %s AND iwiki_id = %s",
+            (principal, iwiki_id),
+        )
+        existing_runtimes = {row[0] for row in cursor.fetchall()}
+        if existing_runtimes and existing_runtimes != {runtime}:
+            raise ValueError("principal runtime differs from existing wiki grants")
+
+
+def _grant_runtime_sql_privileges(cursor, principal: str, runtime: str) -> None:
+    """Grant least-privilege SQL permissions for hosted or direct runtime roles."""
+    role = sql.Identifier(principal)
+    cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA iwiki TO {}").format(role))
+    cursor.execute(
+        sql.SQL(
+            "GRANT SELECT ON iwiki.schema_migrations, iwiki.iwikis, "
+            "iwiki.domains, iwiki.pages, iwiki.chunks, iwiki.links, "
+            "iwiki.code_graph_domain_state, "
+            "iwiki.code_graph_publication_sessions, iwiki.code_graph_publication_attempts, "
+            "iwiki.code_graph_snapshots, iwiki.code_graph_batches, "
+            "iwiki.code_graph_files, iwiki.code_graph_symbols, "
+            "iwiki.code_graph_relations, iwiki.code_graph_wiki_links, "
+            "iwiki.specification_scenarios, "
+            "iwiki.specification_bindings, "
+            "iwiki.specification_evidence, "
+            "iwiki.specification_projection_state TO {}"
+        ).format(role)
+    )
+    cursor.execute(
+        sql.SQL(
+            "GRANT UPDATE (markdown_generation) ON iwiki.domains TO {}"
+        ).format(role)
+    )
+    cursor.execute(
+        sql.SQL(
+            "GRANT INSERT, UPDATE, DELETE ON iwiki.pages, iwiki.chunks, "
+            "iwiki.links, "
+            "iwiki.code_graph_domain_state, "
+            "iwiki.code_graph_publication_sessions, iwiki.code_graph_publication_attempts, "
+            "iwiki.code_graph_snapshots, iwiki.code_graph_batches, "
+            "iwiki.code_graph_files, iwiki.code_graph_symbols, "
+            "iwiki.code_graph_relations, iwiki.code_graph_wiki_links, "
+            "iwiki.specification_scenarios, "
+            "iwiki.specification_bindings, "
+            "iwiki.specification_evidence, "
+            "iwiki.specification_projection_state TO {}"
+        ).format(role)
+    )
+    cursor.execute(
+        sql.SQL(
+            "GRANT USAGE ON SEQUENCE iwiki.pages_page_id_seq, "
+            "iwiki.chunks_chunk_id_seq, iwiki.links_link_id_seq, "
+            "iwiki.code_graph_domain_lock_id_seq TO {}"
+        ).format(role)
+    )
+    cursor.execute(
+        sql.SQL(
+            "GRANT EXECUTE ON FUNCTION "
+            "iwiki.database_principal_can_access(text, bigint, boolean), "
+            "iwiki.database_principal_runtime_domains(text) TO {}"
+        ).format(role)
+    )
+    if runtime == "hosted":
+        cursor.execute(
+            sql.SQL(
+                "GRANT SELECT ON iwiki.tokens, iwiki.token_domain_grants, "
+                "iwiki.token_domain_management_grants TO {}"
+            ).format(role)
+        )
+        cursor.execute(
+            sql.SQL("GRANT UPDATE (last_used_at) ON iwiki.tokens TO {}").format(
+                role
+            )
+        )
+        cursor.execute(
+            sql.SQL(
+                "GRANT INSERT, UPDATE, DELETE ON iwiki.token_domain_grants, "
+                "iwiki.token_domain_management_grants TO {}"
+            ).format(role)
+        )
+        cursor.execute(
+            sql.SQL(
+                "GRANT EXECUTE ON FUNCTION "
+                "iwiki.create_domain_for_principal(text, text) TO {}"
+            ).format(role)
+        )
+    else:
+        cursor.execute(
+            sql.SQL(
+                "REVOKE ALL ON iwiki.tokens, iwiki.token_domain_grants, "
+                "iwiki.token_domain_management_grants FROM {}"
+            ).format(role)
+        )
+        cursor.execute(
+            sql.SQL(
+                "REVOKE EXECUTE ON FUNCTION "
+                "iwiki.create_domain_for_principal(text, text) FROM {}"
+            ).format(role)
+        )
+    # Historical rollback fixtures can provision the pre-quota schema.
+    from .publication_schema import AUTHORIZE, CLEAN, SNAPSHOT_VISIBILITY, VISIBILITY
+    cursor.execute("SELECT to_regprocedure(%s)", ("iwiki." + AUTHORIZE,))
+    if cursor.fetchone()[0] is not None:
+        functions = (
+            AUTHORIZE, *CLEAN, SNAPSHOT_VISIBILITY, VISIBILITY, "publication_now()",
+        )
+        cursor.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(
+            sql.SQL(", ").join(sql.SQL("iwiki." + name) for name in functions), role
+        ))
+
+
 def provision_runtime_grant(
     admin_dsn: str,
     *,
@@ -138,6 +274,7 @@ def provision_runtime_grant(
     read_domains: list[str],
     write_domains: list[str],
     runtime: str,
+    additive: bool = False,
 ) -> dict[str, object]:
     """Map an existing restricted role and grant only runtime SQL privileges."""
     if runtime not in {"hosted", "direct"}:
@@ -150,20 +287,13 @@ def provision_runtime_grant(
         raise ValueError("write grant must also be readable")
     with psycopg.connect(admin_dsn) as connection:
         with connection.cursor() as cursor:
-            exists, invalid = _principal_shape(cursor, principal)
-            if not exists or invalid:
-                raise ValueError("invalid runtime principal")
-            cursor.execute("SELECT to_regclass('iwiki.publication_principals')")
-            if cursor.fetchone()[0] is not None:
-                cursor.execute("LOCK TABLE iwiki.publication_principals IN SHARE MODE")
-                cursor.execute(
-                    "SELECT EXISTS (SELECT FROM iwiki.publication_principals "
-                    "WHERE publisher=to_regrole(quote_ident(%s)) OR "
-                    "(issuer=to_regrole(quote_ident(%s)) AND %s='direct'))",
-                    (principal, principal, runtime),
-                )
-                if cursor.fetchone()[0]:
-                    raise ValueError("publication pair cannot receive this runtime grant")
+            _validate_runtime_principal_assignment(
+                cursor,
+                principal=principal,
+                iwiki_id=iwiki_id,
+                runtime=runtime,
+                additive=additive,
+            )
             cursor.execute(
                 "SELECT slug, domain_id FROM iwiki.domains "
                 "WHERE iwiki_id = %s AND slug = ANY(%s)",
@@ -172,94 +302,45 @@ def provision_runtime_grant(
             domain_ids = {row[0]: row[1] for row in cursor.fetchall()}
             if set(domain_ids) != set(read):
                 raise ValueError("domain grant does not exist")
-            cursor.execute(
-                "DELETE FROM iwiki.database_principal_domain_grants "
-                "WHERE principal = %s AND iwiki_id = %s",
-                (principal, iwiki_id),
-            )
+            if not additive:
+                cursor.execute(
+                    "DELETE FROM iwiki.database_principal_domain_grants "
+                    "WHERE principal = %s AND iwiki_id = %s",
+                    (principal, iwiki_id),
+                )
             for domain in read:
                 cursor.execute(
                     "INSERT INTO iwiki.database_principal_domain_grants "
                     "(principal, iwiki_id, domain_id, runtime, can_read, can_write) "
-                    "VALUES (%s, %s, %s, %s, true, %s)",
+                    "VALUES (%s, %s, %s, %s, true, %s) "
+                    "ON CONFLICT (principal, iwiki_id, domain_id) "
+                    "DO UPDATE SET runtime = EXCLUDED.runtime, "
+                    "can_read = EXCLUDED.can_read, "
+                    "can_write = EXCLUDED.can_write",
                     (principal, iwiki_id, domain_ids[domain], runtime, domain in write),
                 )
-            role = sql.Identifier(principal)
-            cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA iwiki TO {}").format(role))
-            cursor.execute(
-                sql.SQL(
-                    "GRANT SELECT ON iwiki.schema_migrations, iwiki.iwikis, "
-                    "iwiki.tokens, iwiki.token_domain_grants, "
-                    "iwiki.token_domain_management_grants, iwiki.domains, "
-                    "iwiki.pages, iwiki.chunks, iwiki.links, "
-                    "iwiki.code_graph_domain_state, "
-                    "iwiki.code_graph_publication_sessions, iwiki.code_graph_publication_attempts, "
-                    "iwiki.code_graph_snapshots, iwiki.code_graph_batches, "
-                    "iwiki.code_graph_files, iwiki.code_graph_symbols, "
-                    "iwiki.code_graph_relations, iwiki.code_graph_wiki_links, "
-                    "iwiki.specification_scenarios, "
-                    "iwiki.specification_bindings, "
-                    "iwiki.specification_evidence, "
-                    "iwiki.specification_projection_state TO {}"
-                ).format(role)
-            )
-            cursor.execute(
-                sql.SQL("GRANT UPDATE (last_used_at) ON iwiki.tokens TO {}").format(
-                    role
+            _grant_runtime_sql_privileges(cursor, principal, runtime)
+            if additive:
+                cursor.execute(
+                    "SELECT d.slug, g.can_read, g.can_write "
+                    "FROM iwiki.database_principal_domain_grants g "
+                    "JOIN iwiki.domains d USING (iwiki_id, domain_id) "
+                    "WHERE g.principal = %s AND g.iwiki_id = %s "
+                    "ORDER BY d.slug",
+                    (principal, iwiki_id),
                 )
-            )
-            cursor.execute(
-                sql.SQL(
-                    "GRANT UPDATE (markdown_generation) ON iwiki.domains TO {}"
-                ).format(role)
-            )
-            cursor.execute(
-                sql.SQL(
-                    "GRANT INSERT, UPDATE, DELETE ON iwiki.pages, iwiki.chunks, "
-                    "iwiki.links, iwiki.token_domain_grants, "
-                    "iwiki.token_domain_management_grants, "
-                    "iwiki.code_graph_domain_state, "
-                    "iwiki.code_graph_publication_sessions, iwiki.code_graph_publication_attempts, "
-                    "iwiki.code_graph_snapshots, iwiki.code_graph_batches, "
-                    "iwiki.code_graph_files, iwiki.code_graph_symbols, "
-                    "iwiki.code_graph_relations, iwiki.code_graph_wiki_links, "
-                    "iwiki.specification_scenarios, "
-                    "iwiki.specification_bindings, "
-                    "iwiki.specification_evidence, "
-                    "iwiki.specification_projection_state TO {}"
-                ).format(role)
-            )
-            cursor.execute(
-                sql.SQL(
-                    "GRANT USAGE ON SEQUENCE iwiki.pages_page_id_seq, "
-                    "iwiki.chunks_chunk_id_seq, iwiki.links_link_id_seq, "
-                    "iwiki.code_graph_domain_lock_id_seq TO {}"
-                ).format(role)
-            )
-            cursor.execute(
-                sql.SQL(
-                    "GRANT EXECUTE ON FUNCTION "
-                    "iwiki.database_principal_can_access(text, bigint, boolean), "
-                    "iwiki.database_principal_runtime_domains(text), "
-                    "iwiki.create_domain_for_principal(text, text) TO {}"
-                ).format(role)
-            )
-            # Historical rollback fixtures can provision the pre-quota schema.
-            from .publication_schema import AUTHORIZE, CLEAN, SNAPSHOT_VISIBILITY, VISIBILITY
-            cursor.execute("SELECT to_regprocedure(%s)", ("iwiki." + AUTHORIZE,))
-            if cursor.fetchone()[0] is not None:
-                functions = (
-                    AUTHORIZE, *CLEAN, SNAPSHOT_VISIBILITY, VISIBILITY, "publication_now()",
-                )
-                cursor.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(
-                    sql.SQL(", ").join(sql.SQL("iwiki." + name) for name in functions), role
-                ))
+                rows = cursor.fetchall()
+                effective_read = [row[0] for row in rows if row[1]]
+                effective_write = [row[0] for row in rows if row[2]]
+            else:
+                effective_read = list(read)
+                effective_write = list(write)
     return {
         "principal": principal,
         "iwiki": iwiki_id,
         "runtime": runtime,
-        "read_domains": list(read),
-        "write_domains": list(write),
+        "read_domains": effective_read,
+        "write_domains": effective_write,
     }
 
 
