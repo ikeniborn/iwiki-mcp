@@ -959,3 +959,182 @@ def test_bearer_boundary_returns_safe_401_and_403(auth_store):
     with pytest.raises(AccessError) as caught:
         authenticate_bearer(auth_store, f"Bearer {token}")
     assert caught.value.status_code == 401
+
+
+def test_provision_domain_and_grant_ops_reject_disabled_wiki_and_lost_capability(
+    auth_store,
+):
+    from iwiki_mcp.postgres.auth import AccessError
+
+    created, context = _provisioner(auth_store, owner="disable-check")
+    auth_store.provision_domain(context, "owned-before-disable")
+    managed_context = auth_store.authenticate(created["token"])
+    target = auth_store.create_token(
+        "wiki-a", "target-disable", read_domains=["docs"], write_domains=[]
+    )
+
+    auth_store.set_wiki_active("wiki-a", False)
+    try:
+        with pytest.raises(AccessError) as exc:
+            auth_store.provision_domain(managed_context, "created-while-disabled")
+        assert exc.value.status_code == 403
+        assert exc.value.reason is None
+        assert _domain_authority_rows(auth_store, "created-while-disabled") == []
+
+        with pytest.raises(AccessError):
+            auth_store.list_domain_grants(
+                managed_context, "owned-before-disable"
+            )
+        with pytest.raises(AccessError):
+            auth_store.set_domain_grant(
+                managed_context,
+                "owned-before-disable",
+                target["token_id"],
+                can_read=True,
+                can_write=False,
+            )
+        with pytest.raises(AccessError):
+            auth_store.revoke_domain_grant(
+                managed_context,
+                "owned-before-disable",
+                target["token_id"],
+            )
+    finally:
+        auth_store.set_wiki_active("wiki-a", True)
+
+    auth_store.set_create_domain("wiki-a", created["token_id"], False)
+    with pytest.raises(AccessError) as lost_cap:
+        auth_store.provision_domain(managed_context, "after-capability-loss")
+    assert lost_cap.value.status_code == 403
+    assert lost_cap.value.reason == "domain_creation_not_allowed"
+
+
+def test_direct_runtime_principal_has_no_token_or_domain_creation_privileges(
+    auth_store,
+):
+    import psycopg
+
+    from iwiki_mcp.postgres.store import provision_runtime_grant
+    from tests.postgres.conftest import create_runtime_role, drop_runtime_role
+
+    direct_role, _direct_pw = create_runtime_role(auth_store.dsn, prefix="direct_priv")
+    hosted_role, _hosted_pw = create_runtime_role(auth_store.dsn, prefix="hosted_priv")
+    try:
+        provision_runtime_grant(
+            auth_store.dsn,
+            principal=hosted_role,
+            iwiki_id="wiki-a",
+            read_domains=["docs"],
+            write_domains=["docs"],
+            runtime="hosted",
+        )
+        provision_runtime_grant(
+            auth_store.dsn,
+            principal=direct_role,
+            iwiki_id="wiki-a",
+            read_domains=["docs"],
+            write_domains=["docs"],
+            runtime="direct",
+        )
+        with psycopg.connect(auth_store.dsn) as connection:
+            with connection.cursor() as cursor:
+                for table in (
+                    "iwiki.tokens",
+                    "iwiki.token_domain_grants",
+                    "iwiki.token_domain_management_grants",
+                ):
+                    for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                        cursor.execute(
+                            "SELECT has_table_privilege(%s, %s, %s)",
+                            (direct_role, table, priv),
+                        )
+                        assert cursor.fetchone() == (False,), (table, priv)
+                cursor.execute(
+                    "SELECT has_column_privilege(%s, 'iwiki.tokens', "
+                    "'last_used_at', 'UPDATE')",
+                    (direct_role,),
+                )
+                assert cursor.fetchone() == (False,)
+                cursor.execute(
+                    "SELECT has_function_privilege(%s, "
+                    "'iwiki.create_domain_for_principal(text,text)', 'EXECUTE')",
+                    (direct_role,),
+                )
+                assert cursor.fetchone() == (False,)
+
+                # Hosted role retains required auth & domain-creation privileges.
+                cursor.execute(
+                    "SELECT has_table_privilege(%s, 'iwiki.tokens', 'SELECT'), "
+                    "has_column_privilege(%s, 'iwiki.tokens', 'last_used_at', 'UPDATE'), "
+                    "has_table_privilege(%s, 'iwiki.token_domain_grants', 'INSERT'), "
+                    "has_table_privilege(%s, 'iwiki.token_domain_management_grants', 'INSERT'), "
+                    "has_function_privilege(%s, "
+                    "'iwiki.create_domain_for_principal(text,text)', 'EXECUTE')",
+                    (hosted_role,) * 5,
+                )
+                assert cursor.fetchone() == (True, True, True, True, True)
+
+        # Cross-wiki runtime mismatch must be rejected in both replace and
+        # additive modes so role-global SQL privileges cannot be revoked from a
+        # live hosted role or granted to a direct role.
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=hosted_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="direct",
+            )
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=direct_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="hosted",
+            )
+        with pytest.raises(ValueError, match="runtime differs"):
+            provision_runtime_grant(
+                auth_store.dsn,
+                principal=direct_role,
+                iwiki_id="wiki-b",
+                read_domains=["docs"],
+                write_domains=["docs"],
+                runtime="hosted",
+                additive=True,
+            )
+
+        with psycopg.connect(auth_store.dsn) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT has_table_privilege(%s, 'iwiki.tokens', 'SELECT'), "
+                    "has_table_privilege(%s, 'iwiki.tokens', 'SELECT')",
+                    (hosted_role, direct_role),
+                )
+                assert cursor.fetchone() == (True, False)
+
+        # Single-wiki role conversion (additive=False) still succeeds and
+        # revokes hosted-only SQL privileges when switched to direct.
+        provision_runtime_grant(
+            auth_store.dsn,
+            principal=hosted_role,
+            iwiki_id="wiki-a",
+            read_domains=["docs"],
+            write_domains=["docs"],
+            runtime="direct",
+            additive=False,
+        )
+        with psycopg.connect(auth_store.dsn) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT has_table_privilege(%s, 'iwiki.tokens', 'SELECT'), "
+                    "has_function_privilege(%s, "
+                    "'iwiki.create_domain_for_principal(text,text)', 'EXECUTE')",
+                    (hosted_role, hosted_role),
+                )
+                assert cursor.fetchone() == (False, False)
+    finally:
+        drop_runtime_role(auth_store.dsn, direct_role)
+        drop_runtime_role(auth_store.dsn, hosted_role)

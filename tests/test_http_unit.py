@@ -611,3 +611,33 @@ async def test_authenticated_http_body_limit(monkeypatch):
     }).encode()
     assert (await request([(envelope, False)], session=session))["status"] == 200
     assert dispatched[-1] == (envelope, "session")
+
+
+async def test_send_tool_access_denied_includes_can_create_domain_only_on_domain_not_granted():
+    import json
+
+    from iwiki_mcp import http
+
+    async def capture(reason, can_create):
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+
+        await http._send_tool_access_denied(
+            send,
+            9,
+            reason=reason,
+            binding_source="token_default",
+            can_create_domain=can_create,
+        )
+        return json.loads(sent[1]["body"])
+
+    with_cap = await capture("domain_not_granted", True)
+    assert with_cap["error"]["data"]["can_create_domain"] is True
+
+    without_cap = await capture("domain_not_granted", False)
+    assert "can_create_domain" not in without_cap["error"]["data"]
+
+    other_reason = await capture("domain_creation_not_allowed", True)
+    assert "can_create_domain" not in other_reason["error"]["data"]

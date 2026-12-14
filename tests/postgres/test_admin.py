@@ -1320,3 +1320,163 @@ def test_publication_status_cleanup_and_sync_policy_protect_live_uploads(
     assert final_status["policy"]["matches_config"] is True
     assert final_status["policy"]["max_publisher_staged_bytes"] == 536_870_912
     assert final_status["policy"]["staging_retention_seconds"] == 3600
+
+
+def test_admin_atomic_domain_create_additive_principal_and_token_grants(
+    admin_runtime,
+):
+    import psycopg
+
+    config, environ = admin_runtime
+    prefix = ["--config", str(config)]
+    assert _run(["base", "create", *prefix, "--iwiki", "wiki-a"], environ)[0] == 0
+    assert _run(
+        ["domain", "create", *prefix, "--iwiki", "wiki-a", "--domain", "docs"],
+        environ,
+    )[0] == 0
+    hosted = _hosted_principal(config, environ, "wiki-a", ["docs"], ["docs"])
+
+    code, token_out, err = _run(
+        [
+            "token", "create", *prefix, "--iwiki", "wiki-a",
+            "--owner", "alice", "--read-domain", "docs",
+            "--write-domain", "docs", "--hosted-principal", hosted,
+        ],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    token = token_out.strip()
+    service = __import__("iwiki_mcp.admin", fromlist=["admin"])._service(
+        str(config), environ
+    )
+    token_id = service.auth.parse_token(token)[0]
+
+    # Atomically create a new domain with hosted principal + token + management
+    # grants while preserving prior principal grants (`docs`).
+    code, out, err = _run(
+        [
+            "domain", "create", *prefix, "--iwiki", "wiki-a",
+            "--domain", "project-x",
+            "--hosted-principal", hosted,
+            "--grant-token", token_id,
+            "--manage-grants",
+            "--json",
+        ],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    created = json.loads(out)
+    assert created == {
+        "iwiki": "wiki-a",
+        "created": "project-x",
+        "hosted_principal": hosted,
+        "granted_tokens": [token_id],
+        "manage_grants": True,
+    }
+    ctx = service.auth.authenticate(token)
+    assert set(ctx.read_domains) == {"docs", "project-x"}
+    assert set(ctx.write_domains) == {"docs", "project-x"}
+    assert "project-x" in ctx.managed_domains
+
+    code, out, err = _run(
+        ["principal", "inspect", *prefix, "--principal", hosted, "--json"],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    inspected_domains = {row["domain"] for row in json.loads(out)["grants"]}
+    assert inspected_domains == {"docs", "project-x"}
+
+    # Failure in token validation rolls back the entire domain creation.
+    code, out, err = _run(
+        [
+            "domain", "create", *prefix, "--iwiki", "wiki-a",
+            "--domain", "rolled-back",
+            "--hosted-principal", hosted,
+            "--grant-token", "nonexistent-token-id",
+        ],
+        environ,
+    )
+    assert code == 1
+    assert "active token not found" in err
+    with psycopg.connect(service.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM iwiki.domains "
+                "WHERE iwiki_id = 'wiki-a' AND slug = 'rolled-back'"
+            )
+            assert cur.fetchone() == (0,)
+
+    # Additive principal grant + admin token set-domain-grant / revoke-domain-grant.
+    assert _run(
+        ["domain", "create", *prefix, "--iwiki", "wiki-a", "--domain", "extra"],
+        environ,
+    )[0] == 0
+    # Token grant fails before hosted principal covers `extra`.
+    code, _out, err = _run(
+        [
+            "token", "set-domain-grant", *prefix, "--iwiki", "wiki-a",
+            "--token-id", token_id, "--domain", "extra",
+            "--hosted-principal", hosted,
+        ],
+        environ,
+    )
+    assert code == 1
+    assert "hosted principal is not granted" in err
+
+    code, out, err = _run(
+        [
+            "principal", "grant", *prefix, "--principal", hosted,
+            "--iwiki", "wiki-a", "--read-domain", "extra",
+            "--write-domain", "extra", "--runtime", "hosted",
+            "--additive", "--json",
+        ],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    additive_out = json.loads(out)
+    assert additive_out["read_domains"] == ["docs", "extra", "project-x"]
+    assert additive_out["write_domains"] == ["docs", "extra", "project-x"]
+
+    # Runtime mismatch rejected in additive mode.
+    code, _out, err = _run(
+        [
+            "principal", "grant", *prefix, "--principal", hosted,
+            "--iwiki", "wiki-a", "--read-domain", "extra",
+            "--runtime", "direct", "--additive",
+        ],
+        environ,
+    )
+    assert code == 1
+    assert "runtime differs" in err
+
+    code, out, err = _run(
+        [
+            "token", "set-domain-grant", *prefix, "--iwiki", "wiki-a",
+            "--token-id", token_id, "--domain", "extra",
+            "--hosted-principal", hosted, "--read-only", "--json",
+        ],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "iwiki": "wiki-a",
+        "token_id": token_id,
+        "domain": "extra",
+        "can_read": True,
+        "can_write": False,
+    }
+    ctx = service.auth.authenticate(token)
+    assert "extra" in ctx.read_domains
+    assert "extra" not in ctx.write_domains
+
+    code, out, err = _run(
+        [
+            "token", "revoke-domain-grant", *prefix, "--iwiki", "wiki-a",
+            "--token-id", token_id, "--domain", "extra", "--json",
+        ],
+        environ,
+    )
+    assert (code, err) == (0, "")
+    assert json.loads(out)["revoked"] is True
+    ctx = service.auth.authenticate(token)
+    assert "extra" not in ctx.read_domains

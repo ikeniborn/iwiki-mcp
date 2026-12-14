@@ -77,8 +77,15 @@ AUTHORING_RULES: str = """\
   unchanged chunks reuse embeddings. Git keeps its existing freshness and strict-spec
   transaction behavior, then reindexes, commits, and refreshes the graph once. Republish
   makes Code-graph Wiki links current.
-- Code graph, remediation, OKF migration/apply/export, sync, and domain creation tools
-  require Git storage. PostgreSQL domains are provisioned by an administrator.
+- Remediation, OKF migration/apply/export, and `wiki_sync` require Git storage.
+- Hosted PostgreSQL supports `wiki_create_domain(name)` for tokens holding
+  `can_create_domain`: it atomically creates the domain, grants the hosted database
+  principal, grants the calling token read/write and `can_manage_grants`, and expands
+  the current session scope. Local PostgreSQL stdio uses the admin CLI instead.
+- When bootstrapping a new project domain on hosted PostgreSQL, `wiki_bind` refuses
+  an unprovisioned domain with `reason: "domain_not_granted"` (and includes
+  `can_create_domain: true` when the token may create domains). Call
+  `wiki_create_domain(name)` first, then rebind the full project scope.
 
 ## Page authorship, verification and review deadlines
 

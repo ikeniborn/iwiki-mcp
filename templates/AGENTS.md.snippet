@@ -85,8 +85,10 @@ search, `write` = domain to author into). Use the `iwiki` MCP tools:
   across the read scope before designing a new one.
 - **Governance (not routine writing):** `wiki_migrate_okf` / `wiki_apply_okf` /
   `wiki_export_okf` / `wiki_remediation_plan` operate the OKF layout and lint remediation —
-  Git storage only, `unsupported_storage` on PostgreSQL. `wiki_create_domain` provisions an
-  empty domain; on PostgreSQL only from a hosted authenticated session, else
-  `unsupported_storage`. `wiki_list_domain_grants` / `wiki_set_domain_grant` /
+  Git storage only, `unsupported_storage` on PostgreSQL. `wiki_create_domain` provisions a
+  new domain; on hosted PostgreSQL it requires `can_create_domain` and atomically grants
+  the hosted principal and calling token read/write/manage access while expanding the
+  current session (call it before full `wiki_bind` when bootstrapping a missing project
+  domain; local PostgreSQL stdio returns `unsupported_storage`). `wiki_list_domain_grants` / `wiki_set_domain_grant` /
   `wiki_revoke_domain_grant` administer another token's domain access — hosted PostgreSQL
   only, never used to widen the caller's own scope.

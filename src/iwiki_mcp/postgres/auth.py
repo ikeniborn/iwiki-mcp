@@ -315,11 +315,12 @@ class AuthStore:
 
     @staticmethod
     def _active_caller(cursor, context: AuthContext, *, lock: bool) -> bool:
-        suffix = " FOR UPDATE" if lock else ""
+        suffix = " FOR UPDATE OF t" if lock else ""
         cursor.execute(
-            "SELECT can_create_domain FROM iwiki.tokens "
-            "WHERE iwiki_id = %s AND token_id = %s "
-            "AND revoked_at IS NULL" + suffix,
+            "SELECT t.can_create_domain FROM iwiki.tokens t "
+            "JOIN iwiki.iwikis w ON w.iwiki_id = t.iwiki_id "
+            "WHERE t.iwiki_id = %s AND t.token_id = %s "
+            "AND t.revoked_at IS NULL AND w.active = true" + suffix,
             (context.iwiki_id, context.token_id),
         )
         row = cursor.fetchone()
@@ -371,7 +372,7 @@ class AuthStore:
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 if not self._active_caller(cursor, context, lock=True):
-                    raise AccessError(403)
+                    raise AccessError(403, "domain_creation_not_allowed")
                 cursor.execute(
                     "SELECT iwiki.create_domain_for_principal(%s, %s)",
                     (context.iwiki_id, valid_domain),
@@ -595,6 +596,98 @@ class AuthStore:
             "token_id": token_id,
             "domain": valid_domain,
             "can_manage_grants": enabled,
+        }
+
+    def admin_set_domain_grant(
+        self,
+        iwiki_id: str,
+        token_id: str,
+        domain: str,
+        *,
+        can_read: bool = True,
+        can_write: bool = True,
+    ) -> dict:
+        valid_domain = validate_domain_identifier(domain)
+        if not isinstance(can_read, bool) or not isinstance(can_write, bool):
+            raise ValueError("grant flags must be booleans")
+        if can_write and not can_read:
+            raise ValueError("write grant must also be readable")
+        if not can_read and not can_write:
+            raise ValueError("empty grant must be revoked")
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT d.domain_id FROM iwiki.domains d "
+                    "JOIN iwiki.iwikis w ON w.iwiki_id = d.iwiki_id "
+                    "WHERE d.iwiki_id = %s AND d.slug = %s "
+                    "AND w.active = true",
+                    (iwiki_id, valid_domain),
+                )
+                domain_row = cursor.fetchone()
+                cursor.execute(
+                    "SELECT 1 FROM iwiki.tokens WHERE iwiki_id = %s "
+                    "AND token_id = %s AND revoked_at IS NULL FOR UPDATE",
+                    (iwiki_id, token_id),
+                )
+                token_row = cursor.fetchone()
+                if domain_row is None or token_row is None:
+                    raise ValueError("active token or domain not found")
+                domain_id = domain_row[0]
+                cursor.execute(
+                    "INSERT INTO iwiki.token_domain_grants "
+                    "(iwiki_id, token_id, domain_id, can_read, can_write) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT (iwiki_id, token_id, domain_id) "
+                    "DO UPDATE SET can_read = EXCLUDED.can_read, "
+                    "can_write = EXCLUDED.can_write",
+                    (iwiki_id, token_id, domain_id, can_read, can_write),
+                )
+        return {
+            "iwiki": iwiki_id,
+            "token_id": token_id,
+            "domain": valid_domain,
+            "can_read": can_read,
+            "can_write": can_write,
+        }
+
+    def admin_revoke_domain_grant(
+        self,
+        iwiki_id: str,
+        token_id: str,
+        domain: str,
+    ) -> dict:
+        valid_domain = validate_domain_identifier(domain)
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT d.domain_id FROM iwiki.domains d "
+                    "JOIN iwiki.iwikis w ON w.iwiki_id = d.iwiki_id "
+                    "WHERE d.iwiki_id = %s AND d.slug = %s "
+                    "AND w.active = true",
+                    (iwiki_id, valid_domain),
+                )
+                domain_row = cursor.fetchone()
+                cursor.execute(
+                    "SELECT 1 FROM iwiki.tokens WHERE iwiki_id = %s "
+                    "AND token_id = %s AND revoked_at IS NULL FOR UPDATE",
+                    (iwiki_id, token_id),
+                )
+                token_row = cursor.fetchone()
+                if domain_row is None or token_row is None:
+                    raise ValueError("active token or domain not found")
+                domain_id = domain_row[0]
+                cursor.execute(
+                    "DELETE FROM iwiki.token_domain_grants "
+                    "WHERE iwiki_id = %s AND token_id = %s "
+                    "AND domain_id = %s",
+                    (iwiki_id, token_id, domain_id),
+                )
+                revoked = cursor.rowcount == 1
+        return {
+            "iwiki": iwiki_id,
+            "token_id": token_id,
+            "domain": valid_domain,
+            "revoked": revoked,
         }
 
     def list_tokens(self, iwiki_id: str) -> list[dict]:

@@ -122,7 +122,12 @@ def _tool_result(response):
 
 
 def _assert_tool_denied(
-    response, *, request_id=2, reason=None, binding_source="token_default"
+    response,
+    *,
+    request_id=2,
+    reason=None,
+    binding_source="token_default",
+    can_create_domain=None,
 ):
     """Assert the JSON-RPC shape of a `tools/call` refused at the gate.
 
@@ -139,6 +144,8 @@ def _assert_tool_denied(
     }
     if reason is not None:
         data["reason"] = reason
+    if can_create_domain is True:
+        data["can_create_domain"] = True
     assert response.status_code == 200
     assert response.json() == {
         "jsonrpc": "2.0",
@@ -447,6 +454,7 @@ def test_streamable_http_auth_origin_acl_and_pool_contract(hosted_runtime):
             "write": ["docs"],
             "primary": "docs",
             "domains": ["docs"],
+            "can_create_domain": False,
             # No wiki_bind ran in this session, so the scope comes from the
             # token's own grants and the answer says so.
             "binding_source": "token_default",
@@ -1503,7 +1511,9 @@ def test_hosted_bind_before_creating_the_project_domain(
             },
             session_id=session_id,
         )
-        _assert_tool_denied(premature, reason="domain_not_granted")
+        _assert_tool_denied(
+            premature, reason="domain_not_granted", can_create_domain=True
+        )
 
         bound = _tool_result(
             _tool_call(
@@ -1772,3 +1782,152 @@ def test_lifecycle_search_bound_http(hosted_runtime, monkeypatch):
         asyncio.run(call("wiki_bind", {"read": ["docs"], "write": ["docs"], "primary": "docs"}))
         assert asyncio.run(call("wiki_status", {}))["binding_source"] == "session"
         asyncio.run(check_lifecycle(call, "docs", postgres=True))
+
+
+def test_hosted_domain_not_granted_is_non_oracle_and_status_reports_capability(
+    hosted_runtime, monkeypatch
+):
+    from iwiki_mcp import server
+
+    original_store = server._postgres_store_for_binding
+    monkeypatch.setattr(
+        server,
+        "_postgres_store_for_binding",
+        lambda binding: original_store(binding).with_embedder(
+            lambda _cfg, texts: [[1.0, 0.0, 0.0] for _text in texts]
+        ),
+    )
+    runtime = hosted_runtime.runtime
+    auth = hosted_runtime.auth
+    creator = auth.create_token(
+        "wiki-a",
+        "oracle-creator",
+        read_domains=["docs"],
+        write_domains=["docs"],
+        can_create_domain=True,
+    )
+
+    with TestClient(runtime.app, base_url="http://127.0.0.1:8765") as client:
+        session_id = _initialize(client, creator["token"]).headers[
+            "mcp-session-id"
+        ]
+        _request(
+            client,
+            creator["token"],
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            session_id=session_id,
+        )
+
+        # Tools list exposes non-empty description for wiki_create_domain and
+        # no root anyOf on any tool schema.
+        tools = _request(
+            client,
+            creator["token"],
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            session_id=session_id,
+        ).json()["result"]["tools"]
+        by_name = {tool["name"]: tool for tool in tools}
+        assert "can_create_domain" in by_name["wiki_create_domain"]["description"]
+        assert not any("anyOf" in tool["inputSchema"] for tool in tools)
+
+        # wiki_status reports the caller's own can_create_domain capability.
+        status = _tool_result(
+            _tool_call(
+                client,
+                creator["token"],
+                "wiki_status",
+                {},
+                session_id=session_id,
+            )
+        )
+        assert status["can_create_domain"] is True
+
+        # Binding an ungranted existing domain (`private`) and a nonexistent
+        # domain (`never-created`) produce byte-identical refusals (no oracle).
+        existing_ungranted = _tool_call(
+            client,
+            creator["token"],
+            "wiki_bind",
+            {"read": ["docs", "private"], "write": ["docs"], "primary": "docs"},
+            session_id=session_id,
+        )
+        nonexistent = _tool_call(
+            client,
+            creator["token"],
+            "wiki_bind",
+            {
+                "read": ["docs", "never-created"],
+                "write": ["docs"],
+                "primary": "docs",
+            },
+            session_id=session_id,
+        )
+        _assert_tool_denied(
+            existing_ungranted,
+            reason="domain_not_granted",
+            can_create_domain=True,
+        )
+        assert existing_ungranted.json() == nonexistent.json()
+
+        # Direct bootstrap from token_default without prior wiki_bind creates
+        # the domain, grants caller & principal, and allows immediate write +
+        # code-graph publication begin.
+        created = _tool_result(
+            _tool_call(
+                client,
+                creator["token"],
+                "wiki_create_domain",
+                {"name": "direct-bootstrap"},
+                session_id=session_id,
+            )
+        )
+        assert created["created"] == "direct-bootstrap"
+        assert created["primary"] == "direct-bootstrap"
+
+        written = _tool_result(
+            _tool_call(
+                client,
+                creator["token"],
+                "wiki_write_page",
+                {
+                    "author": "agent:iwiki-test-editor/1",
+                    "domain": "direct-bootstrap",
+                    "slug": "concept/start",
+                    "markdown": "# Start\n\n## Overview\nalpha lead.\n",
+                    "type": "concept",
+                },
+                session_id=session_id,
+            )
+        )
+        assert written["page"] == "direct-bootstrap/concept/start.md"
+
+        pub_begin = _tool_result(
+            _tool_call(
+                client,
+                creator["token"],
+                "wiki_code_publish_begin",
+                {
+                    "header": {
+                        "protocol_version": 1,
+                        "schema_version": 2,
+                        "repository_id": "direct-bootstrap",
+                        "source_fingerprint": "sf-bootstrap",
+                        "parser_fingerprint": "pf-bootstrap",
+                        "normalizer_version": "n1",
+                        "unicode_data_version": "15.1",
+                        "languages": ["python"],
+                        "expected_counts": {
+                            "repositories": 1,
+                            "files": 1,
+                            "symbols": 0,
+                            "relations": 0,
+                        },
+                        "graph_payload_revision": "sha256:" + "a" * 64,
+                    }
+                },
+                session_id=session_id,
+            )
+        )
+        assert pub_begin["binding_source"] == "session"
+        assert "error" not in pub_begin, pub_begin
+        assert pub_begin["session_id"]

@@ -24,8 +24,12 @@ iwiki-mcp base show --iwiki team-wiki
 iwiki-mcp base disable --iwiki team-wiki
 iwiki-mcp base enable --iwiki team-wiki
 iwiki-mcp domain create --iwiki team-wiki --domain backend
+iwiki-mcp domain create --iwiki team-wiki --domain backend --hosted-principal iwiki_hosted --grant-token replace-with-token-id --manage-grants --json
+iwiki-mcp principal grant --iwiki team-wiki --principal iwiki_hosted --runtime hosted --read-domain backend --write-domain backend --additive --json
 iwiki-mcp token list --iwiki team-wiki
 iwiki-mcp token set-create-domain --iwiki team-wiki --token-id replace-with-token-id --enabled
+iwiki-mcp token set-domain-grant --iwiki team-wiki --token-id replace-with-token-id --domain backend --hosted-principal iwiki_hosted --json
+iwiki-mcp token revoke-domain-grant --iwiki team-wiki --token-id replace-with-token-id --domain backend --json
 iwiki-mcp token set-domain-management --iwiki team-wiki --token-id replace-with-token-id --domain backend --enabled
 iwiki-mcp token revoke --token-id replace-with-token-id
 iwiki-mcp base import-git --iwiki team-wiki --path /srv/old-wiki --dry-run --json
@@ -89,7 +93,11 @@ Create the PostgreSQL runtime login out of band before registering it. Its passw
 runtime configuration stay separate from the schema-owner configuration. `principal
 grant` never creates a role and never accepts its password. Register each runtime role
 and its domain grants explicitly, then inspect the exact hosted role before issuing any
-token.
+token. Pass `--additive` to `principal grant` to add domains without replacing existing
+grants for that principal in the same wiki, or pass `--hosted-principal` (and optionally
+`--grant-token` / `--manage-grants`) directly to `domain create` to provision the domain
+and its grants in one atomic transaction. `direct` roles receive only content, code-graph,
+and specification SQL privileges — never token-table or domain-creation privileges.
 
 ```bash
 iwiki-mcp principal grant --config /opt/iwiki-mcp/admin-server.toml --iwiki team-wiki --principal iwiki_hosted --runtime hosted --read-domain backend --write-domain backend
