@@ -379,8 +379,9 @@ def test_shared_engine_http_client_reuses_client_and_respects_monkeypatch(monkey
 
 def test_trim_native_heap_throttles_and_respects_force(monkeypatch):
     calls: list[int] = []
-    now = [100.0]
-    monkeypatch.setattr(memory, "_LAST_TRIM_MONOTONIC", 0.0)
+    # Uptime < 30s must still allow the initial non-forced trim.
+    now = [5.0]
+    monkeypatch.setattr(memory, "_LAST_TRIM_MONOTONIC", None)
     monkeypatch.setattr(memory, "_LIBC_INITIALIZED", True)
     monkeypatch.setattr(memory, "_MALLOC_TRIM", lambda pad: calls.append(pad) or 1)
     monkeypatch.setattr(memory.time, "monotonic", lambda: now[0])
@@ -389,14 +390,116 @@ def test_trim_native_heap_throttles_and_respects_force(monkeypatch):
     assert calls == [0]
 
     # Within throttle interval: skipped unless forced.
-    now[0] = 110.0
+    now[0] = 15.0
     assert memory.trim_native_heap(min_interval_seconds=30.0) is False
     assert calls == [0]
 
     assert memory.trim_native_heap(force=True, min_interval_seconds=30.0) is True
     assert calls == [0, 0]
 
-    # After interval elapses: runs again.
-    now[0] = 145.0
+    # After interval elapses: skipped non-blocking if another trim is active.
+    now[0] = 50.0
+    assert memory._EXEC_LOCK.acquire(blocking=False)
+    try:
+        assert memory.trim_native_heap(min_interval_seconds=30.0) is False
+        assert calls == [0, 0]
+    finally:
+        memory._EXEC_LOCK.release()
+
+    # Subsequent call runs since the skipped trim did not advance the timestamp.
     assert memory.trim_native_heap(min_interval_seconds=30.0) is True
     assert calls == [0, 0, 0]
+
+
+async def test_stateless_transport_preserves_session_state_until_in_flight_worker_finishes(
+    tmp_path,
+):
+    probe = server.IdleFastMCP("race-probe")
+    probe.settings.json_response = True
+    probe.settings.stateless_http = True
+    probe.settings.transport_security = TransportSecuritySettings(
+        allowed_hosts=["127.0.0.1:*"],
+        allowed_origins=[],
+    )
+    started = threading.Event()
+    proceed = threading.Event()
+    observed: list[tuple[bool, bool, str | None]] = []
+
+    def slow_sync_tool() -> dict:
+        started.set()
+        proceed.wait(timeout=2.0)
+        state = server._SESSION_BINDING.get()
+        ctx = server._AUTH_CONTEXT.get()
+        observed.append(
+            (
+                ctx is not None,
+                state is not None and state.auth_context() is not None,
+                state.binding_source() if state is not None else None,
+            )
+        )
+        return {"ok": True}
+
+    probe.tool(name="slow_sync")(server._threaded(slow_sync_tool))
+
+    class _AuthStore:
+        def authenticate(self, token):
+            assert token == "tok"
+            return AuthContext(
+                iwiki_id="w1",
+                token_id="t1",
+                read_domains=("d1",),
+                write_domains=("d1",),
+                primary="d1",
+            )
+
+    inner = probe.streamable_http_app()
+    cfg = SimpleNamespace(
+        server=SimpleNamespace(allowed_origins=[]),
+        storage=SimpleNamespace(
+            host="localhost",
+            port=5432,
+            database="fixture",
+            user="fixture",
+            sslmode="disable",
+            password="fixture",
+        ),
+        models=SimpleNamespace(
+            embed_model="fixture",
+            embed_dimensions=3,
+            rerank_model="",
+        ),
+    )
+    app = AuthenticatedMCPMiddleware(
+        inner, config=cfg, auth_store=_AuthStore(), project_dir=str(tmp_path)
+    )
+    async with probe.session_manager.run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8765"
+        ) as client:
+            baseline_tasks = len(asyncio.all_tasks())
+            headers = {
+                "Authorization": "Bearer tok",
+                "Accept": "application/json, text/event-stream",
+            }
+            req_task = asyncio.create_task(
+                client.post(
+                    "/mcp",
+                    json=_tool_call_body(1, "slow_sync", {}),
+                    headers=headers,
+                )
+            )
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            req_task.cancel()
+            await asyncio.sleep(0.05)
+            # Middleware must keep the session lock held while the worker thread runs.
+            assert not req_task.done()
+
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await req_task
+            await asyncio.sleep(0.02)
+            assert observed == [(True, True, "token_default")]
+            assert len(asyncio.all_tasks()) <= baseline_tasks

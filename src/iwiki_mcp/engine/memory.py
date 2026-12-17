@@ -7,7 +7,8 @@ from threading import Lock
 import time
 
 _TRIM_LOCK = Lock()
-_LAST_TRIM_MONOTONIC = 0.0
+_EXEC_LOCK = Lock()
+_LAST_TRIM_MONOTONIC: float | None = None
 _DEFAULT_MIN_INTERVAL_SECONDS = 30.0
 _LIBC_INITIALIZED = False
 _MALLOC_TRIM = None
@@ -47,10 +48,24 @@ def trim_native_heap(
         fn = _resolve_malloc_trim()
         if fn is None:
             return False
-        if not force and (now - _LAST_TRIM_MONOTONIC) < min_interval_seconds:
+        if (
+            not force
+            and _LAST_TRIM_MONOTONIC is not None
+            and (now - _LAST_TRIM_MONOTONIC) < min_interval_seconds
+        ):
+            return False
+        if not force and not _EXEC_LOCK.acquire(blocking=False):
             return False
         _LAST_TRIM_MONOTONIC = now
+    if force:
+        with _EXEC_LOCK:
+            try:
+                return bool(fn(0))
+            except Exception:
+                return False
     try:
         return bool(fn(0))
     except Exception:
         return False
+    finally:
+        _EXEC_LOCK.release()

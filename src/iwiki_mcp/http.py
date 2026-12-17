@@ -110,21 +110,28 @@ class ShieldedStatelessSessionManager(StreamableHTTPSessionManager):
             security_settings=self.security_settings,
         )
 
+        server_done = anyio.Event()
+
         async def run_stateless_server(
             *, task_status=anyio.TASK_STATUS_IGNORED
         ) -> None:
-            async with http_transport.connect() as streams:
-                read_stream, write_stream = streams
-                task_status.started()
-                try:
-                    await self.app.run(
-                        read_stream,
-                        write_stream,
-                        self.app.create_initialization_options(),
-                        stateless=True,
-                    )
-                except Exception:  # pragma: no cover
-                    logger.exception("Stateless session crashed")
+            try:
+                async with http_transport.connect() as streams:
+                    read_stream, write_stream = streams
+                    task_status.started()
+                    try:
+                        await self.app.run(
+                            read_stream,
+                            write_stream,
+                            self.app.create_initialization_options(),
+                            stateless=True,
+                        )
+                    except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                        pass
+                    except Exception:  # pragma: no cover
+                        logger.exception("Stateless session crashed")
+            finally:
+                server_done.set()
 
         assert self._task_group is not None
         await self._task_group.start(run_stateless_server)
@@ -133,6 +140,9 @@ class ShieldedStatelessSessionManager(StreamableHTTPSessionManager):
         finally:
             with anyio.CancelScope(shield=True):
                 await http_transport.terminate()
+                # Wait for any in-flight tool thread before middleware exits
+                # `state.request_lock()` and resets effective session bindings.
+                await server_done.wait()
 
 
 @dataclass(frozen=True)
