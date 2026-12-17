@@ -5,6 +5,7 @@ import numbers
 
 import httpx
 
+from . import http_client
 from .config import Config
 
 
@@ -26,7 +27,7 @@ def rerank_candidates(cfg: Config, query: str,
     )
 
     try:
-        response = httpx.post(
+        response = http_client.post(
             f"{cfg.base_url}/rerank",
             json={
                 "model": cfg.rerank_model,

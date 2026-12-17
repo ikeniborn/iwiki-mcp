@@ -72,3 +72,57 @@ def test_registration_failure_is_retried_on_next_checkout(vector_types, monkeypa
     monkeypatch.setattr(store, "register_vector", register)
     with _store(connection)._connect():
         assert connection.adapters.get_dumper(np.ndarray, PyFormat.BINARY).oid == 20000
+
+
+def test_replacement_connections_reuse_dumper_classes_without_optimised_growth(
+    vector_types,
+):
+    first = _connection()
+    with _store(first)._connect():
+        original = first.adapters.get_dumper_by_oid(20000, Format.BINARY)
+
+    baseline = len(AdaptersMap._optimised)
+    for _ in range(25):
+        replacement = _connection()
+        with _store(replacement)._connect():
+            assert replacement.adapters.get_dumper_by_oid(20000, Format.BINARY) is original
+    assert len(AdaptersMap._optimised) == baseline
+
+
+def test_postgres_store_principal_validation_uses_connection_factory(monkeypatch):
+    from iwiki_mcp.postgres import store
+    from iwiki_mcp.postgres.auth import AuthContext
+
+    captured: dict = {}
+
+    @contextmanager
+    def pooled():
+        yield _connection()
+
+    def fake_validate(dsn, **kwargs):
+        captured["dsn"] = dsn
+        captured["kwargs"] = kwargs
+        return None
+
+    def fail_direct_connect(*args, **kwargs):
+        pytest.fail("validate_direct_principal must not open an unpooled connection")
+
+    monkeypatch.setattr(store, "validate_direct_principal", fake_validate)
+    monkeypatch.setattr(psycopg, "connect", fail_direct_connect)
+
+    ctx = AuthContext(
+        iwiki_id="fixture",
+        token_id="tok",
+        read_domains=("docs",),
+        write_domains=("docs",),
+        primary="docs",
+    )
+    PostgresStore(
+        "postgresql://unused/db",
+        "fixture",
+        None,
+        auth_context=ctx,
+        connection_factory=pooled,
+        require_database_principal=True,
+    )
+    assert captured["kwargs"]["connection_factory"] is pooled

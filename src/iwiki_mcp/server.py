@@ -138,6 +138,20 @@ class IdleFastMCP(FastMCP):
     def set_idle_timeout(self, timeout_seconds: int) -> None:
         self._idle_timeout_seconds = timeout_seconds
 
+    def streamable_http_app(self):
+        if self._session_manager is None:
+            from .http import ShieldedStatelessSessionManager
+
+            self._session_manager = ShieldedStatelessSessionManager(
+                app=self._mcp_server,
+                event_store=self._event_store,
+                retry_interval=self._retry_interval,
+                json_response=self.settings.json_response,
+                stateless=self.settings.stateless_http,
+                security_settings=self.settings.transport_security,
+            )
+        return super().streamable_http_app()
+
     async def call_tool(self, name: str, arguments: dict):
         tracker = self._idle_tracker
         if tracker is None:
@@ -2222,6 +2236,9 @@ def wiki_code_refresh_links(domain: str) -> dict:
         _hosted_code_graph_settings(),
         lock_timeout_ms=_CODE_PUBLICATION_LOCK_TIMEOUT_MS,
         domain=valid_domain,
+        connection_factory=(
+            _HOSTED_POOL.connection if _HOSTED_POOL is not None else None
+        ),
     ).refresh_wiki_links()
 
 
@@ -6170,22 +6187,44 @@ wiki_sync = _mutation_guard(wiki_sync)
 _DEFAULT_TOOL_CEILING = 8
 _POOL_RESERVE = 2
 _TOOL_LIMITER = anyio.CapacityLimiter(_DEFAULT_TOOL_CEILING)
+# Serialize heavy code-graph activations and wiki-link refreshes so overlapping
+# full-snapshot materializations cannot multiply peak RSS.
+_HEAVY_CODEGRAPH_LIMITER = anyio.CapacityLimiter(1)
 
 
-def _threaded(fn):
+def _threaded(
+    fn,
+    *,
+    heavy_limiter: anyio.CapacityLimiter | None = None,
+    trim_heap: bool = False,
+    force_trim: bool = False,
+):
     """Register `fn` as an async tool that runs the sync body on a thread."""
+    from .engine.memory import trim_native_heap
+
+    def _run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if (trim_heap or force_trim) and _HOSTED_POOL is not None:
+                trim_native_heap(force=force_trim)
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
-        return await anyio.to_thread.run_sync(
-            functools.partial(fn, *args, **kwargs), limiter=_TOOL_LIMITER
-        )
+        if heavy_limiter is None:
+            return await anyio.to_thread.run_sync(
+                functools.partial(_run, *args, **kwargs), limiter=_TOOL_LIMITER
+            )
+        async with heavy_limiter:
+            return await anyio.to_thread.run_sync(
+                functools.partial(_run, *args, **kwargs), limiter=_TOOL_LIMITER
+            )
 
     return wrapper
 
 
 # Thin MCP wrappers; implementation functions above stay unit-testable.
-mcp.tool()(_threaded(wiki_status))
+mcp.tool()(_threaded(wiki_status, trim_heap=True))
 mcp.tool()(_threaded(wiki_code_status))
 mcp.tool()(_threaded(wiki_code_index))
 mcp.tool()(_threaded(wiki_code_search))
@@ -6193,17 +6232,29 @@ mcp.tool()(_threaded(wiki_code_context))
 mcp.tool()(_threaded(wiki_code_publish_begin))
 mcp.tool()(_threaded(wiki_code_publish_inspect))
 mcp.tool()(_threaded(wiki_code_publish_batch))
-mcp.tool()(_threaded(wiki_code_publish_finalize))
+mcp.tool()(
+    _threaded(
+        wiki_code_publish_finalize,
+        heavy_limiter=_HEAVY_CODEGRAPH_LIMITER,
+        force_trim=True,
+    )
+)
 mcp.tool()(_threaded(wiki_code_publish_abort))
-mcp.tool()(_threaded(wiki_code_refresh_links))
+mcp.tool()(
+    _threaded(
+        wiki_code_refresh_links,
+        heavy_limiter=_HEAVY_CODEGRAPH_LIMITER,
+        force_trim=True,
+    )
+)
 mcp.tool()(_threaded(wiki_list_domains))
 mcp.tool()(_threaded(wiki_list_pages))
 mcp.tool()(_threaded(wiki_read_page))
-mcp.tool()(_threaded(wiki_search))
-mcp.tool()(_threaded(wiki_spec_search))
+mcp.tool()(_threaded(wiki_search, trim_heap=True))
+mcp.tool()(_threaded(wiki_spec_search, trim_heap=True))
 mcp.tool()(_threaded(wiki_spec_context))
-mcp.tool()(_threaded(wiki_spec_resolve))
-mcp.tool()(_threaded(wiki_related))
+mcp.tool()(_threaded(wiki_spec_resolve, trim_heap=True))
+mcp.tool()(_threaded(wiki_related, trim_heap=True))
 mcp.tool()(_threaded(wiki_write_page))
 mcp.tool()(_threaded(wiki_update_page))
 mcp.tool()(_threaded(wiki_verify_page))
@@ -6219,7 +6270,7 @@ mcp.tool()(_threaded(wiki_list_domain_grants))
 mcp.tool()(_threaded(wiki_set_domain_grant))
 mcp.tool()(_threaded(wiki_revoke_domain_grant))
 mcp.tool()(_threaded(wiki_bind))
-mcp.tool()(_threaded(wiki_lint))
+mcp.tool()(_threaded(wiki_lint, trim_heap=True))
 mcp.tool()(_threaded(wiki_remediation_plan))
 mcp.tool()(_threaded(wiki_migrate_okf))
 mcp.tool()(_threaded(wiki_apply_okf))

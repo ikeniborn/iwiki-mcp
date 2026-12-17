@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import time
 import httpx
+from . import http_client
 from .config import Config
 
 _MAX_ATTEMPTS = 3
@@ -35,7 +36,7 @@ def probe_embedding_endpoint(cfg: Config) -> None:
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
 
     try:
-        response = httpx.post(
+        response = http_client.post(
             url,
             json=payload,
             headers=headers,
@@ -102,7 +103,7 @@ def embed_texts(cfg: Config, texts: list[str]) -> list[list[float]]:
     last: httpx.HTTPError | None = None
     for attempt in range(_MAX_ATTEMPTS):
         try:
-            resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+            resp = http_client.post(url, json=payload, headers=headers, timeout=60.0)
             resp.raise_for_status()
             data = resp.json().get("data", [])
             return [row["embedding"] for row in sorted(data, key=lambda r: r["index"])]

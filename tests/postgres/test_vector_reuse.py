@@ -43,3 +43,26 @@ def test_pooled_checkouts_reuse_working_vector_adapters(postgres_dsn):
                     "SELECT %s::vector = '[1,2,3]'::vector",
                     (np.array([1, 2, 3], dtype=np.float32),),
                 ).fetchone() == (True,)
+
+
+def test_new_physical_connections_do_not_grow_adapters_map_optimised(postgres_dsn):
+    import numpy as np
+    from psycopg.adapt import AdaptersMap
+
+    # Warm up the OID-cached vector dumper classes on the first physical connection.
+    warmup = PostgresStore(postgres_dsn, "fixture", None)
+    with warmup._connect() as connection:
+        assert connection.execute(
+            "SELECT %s::vector = '[1,2,3]'::vector",
+            (np.array([1, 2, 3], dtype=np.float32),),
+        ).fetchone() == (True,)
+
+    baseline = len(AdaptersMap._optimised)
+    for _ in range(20):
+        fresh = PostgresStore(postgres_dsn, "fixture", None)
+        with fresh._connect() as connection:
+            assert connection.execute(
+                "SELECT %s::vector = '[1,2,3]'::vector",
+                (np.array([1, 2, 3], dtype=np.float32),),
+            ).fetchone() == (True,)
+    assert len(AdaptersMap._optimised) == baseline

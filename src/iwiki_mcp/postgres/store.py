@@ -6,13 +6,34 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+from threading import Lock
 from typing import Any, ContextManager
 
 import numpy as np
 import psycopg
 from psycopg import sql
-from pgvector.psycopg import register_vector
+from psycopg.types import TypeInfo
 from psycopg.types.json import Jsonb
+from pgvector import Bit, HalfVector, SparseVector, Vector
+from pgvector.psycopg.bit import BitBinaryDumper, BitDumper
+from pgvector.psycopg.halfvec import (
+    HalfVectorBinaryDumper,
+    HalfVectorBinaryLoader,
+    HalfVectorDumper,
+    HalfVectorLoader,
+)
+from pgvector.psycopg.sparsevec import (
+    SparseVectorBinaryDumper,
+    SparseVectorBinaryLoader,
+    SparseVectorDumper,
+    SparseVectorLoader,
+)
+from pgvector.psycopg.vector import (
+    VectorBinaryDumper,
+    VectorBinaryLoader,
+    VectorDumper,
+    VectorLoader,
+)
 
 from .. import graph, indexer, retrieval
 from ..engine import frontmatter
@@ -42,6 +63,87 @@ from .auth import AccessError, AuthContext
 
 _BLOCKING_FINDINGS = {"deep_heading", "pre_h2_text"}
 _SPECIFICATION_PREPARATION_FAILED = object()
+_VECTOR_DUMPER_LOCK = Lock()
+_VECTOR_DUMPER_CACHE: dict[tuple[str, int], tuple[type, type]] = {}
+
+
+def _cached_vector_dumpers(
+    kind: str, oid: int, text_base: type, binary_base: type
+) -> tuple[type, type]:
+    """Reuse one dynamic dumper class pair per (type, oid) across connections.
+
+    pgvector's built-in register_*_info creates anonymous classes on every call,
+    which psycopg's class-level AdaptersMap._optimised retains permanently.
+    """
+    key = (kind, oid)
+    cached = _VECTOR_DUMPER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _VECTOR_DUMPER_LOCK:
+        cached = _VECTOR_DUMPER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        text_cls = type(f"_Iwiki{kind.title()}TextDumper_{oid}", (text_base,), {"oid": oid})
+        binary_cls = type(
+            f"_Iwiki{kind.title()}BinaryDumper_{oid}", (binary_base,), {"oid": oid}
+        )
+        pair = (text_cls, binary_cls)
+        _VECTOR_DUMPER_CACHE[key] = pair
+        return pair
+
+
+def register_vector(connection: Any) -> None:
+    """Register pgvector adapters on a connection without leaking dumper classes."""
+    vector_info = TypeInfo.fetch(connection, "vector")
+    if vector_info is None:
+        raise psycopg.ProgrammingError("vector type not found in the database")
+    vector_info.register(connection)
+    text_dumper, binary_dumper = _cached_vector_dumpers(
+        "vector", vector_info.oid, VectorDumper, VectorBinaryDumper
+    )
+    adapters = connection.adapters
+    adapters.register_dumper(Vector, text_dumper)
+    adapters.register_dumper(Vector, binary_dumper)
+    adapters.register_dumper("numpy.ndarray", text_dumper)
+    adapters.register_dumper("numpy.ndarray", binary_dumper)
+    adapters.register_loader(vector_info.oid, VectorLoader)
+    adapters.register_loader(vector_info.oid, VectorBinaryLoader)
+
+    bit_info = TypeInfo.fetch(connection, "bit")
+    if bit_info is not None:
+        bit_info.register(connection)
+        bit_text, bit_binary = _cached_vector_dumpers(
+            "bit", bit_info.oid, BitDumper, BitBinaryDumper
+        )
+        adapters.register_dumper(Bit, bit_text)
+        adapters.register_dumper(Bit, bit_binary)
+
+    halfvec_info = TypeInfo.fetch(connection, "halfvec")
+    if halfvec_info is not None:
+        halfvec_info.register(connection)
+        half_text, half_binary = _cached_vector_dumpers(
+            "halfvec", halfvec_info.oid, HalfVectorDumper, HalfVectorBinaryDumper
+        )
+        adapters.register_dumper(HalfVector, half_text)
+        adapters.register_dumper(HalfVector, half_binary)
+        adapters.register_loader(halfvec_info.oid, HalfVectorLoader)
+        adapters.register_loader(halfvec_info.oid, HalfVectorBinaryLoader)
+
+    sparsevec_info = TypeInfo.fetch(connection, "sparsevec")
+    if sparsevec_info is not None:
+        sparsevec_info.register(connection)
+        sparse_text, sparse_binary = _cached_vector_dumpers(
+            "sparsevec",
+            sparsevec_info.oid,
+            SparseVectorDumper,
+            SparseVectorBinaryDumper,
+        )
+        adapters.register_dumper(SparseVector, sparse_text)
+        adapters.register_dumper(SparseVector, sparse_binary)
+        adapters.register_loader(sparsevec_info.oid, SparseVectorLoader)
+        adapters.register_loader(sparsevec_info.oid, SparseVectorBinaryLoader)
+
+
 _PROTECTED_TABLES = (
     "domains",
     "pages",
@@ -480,6 +582,7 @@ class PostgresStore:
                 iwiki_id=self.iwiki_id,
                 read_domains=context.read_domains,
                 write_domains=context.write_domains,
+                connection_factory=self._connection_factory,
             ) is not None:
                 raise ValueError("invalid_config")
 

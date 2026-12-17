@@ -2,6 +2,7 @@ FROM ghcr.io/astral-sh/uv:0.8.14 AS uv
 FROM python:3.12.11-slim-bookworm
 
 ENV PATH="/app/.venv/bin:$PATH" \
+    MALLOC_ARENA_MAX="2" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
