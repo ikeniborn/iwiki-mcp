@@ -11,6 +11,7 @@ import time
 
 import httpx
 
+from . import http_client
 from .config import Config
 from . import frontmatter as fm
 
@@ -63,7 +64,7 @@ def _decide(cfg: Config, body: str) -> PageTypeDecision:
         }
     }
     try:
-        response = httpx.post(
+        response = http_client.post(
             f"{cfg.system1_base_url}/systemone",
             json=request,
             headers={"Authorization": f"Bearer {cfg.system1_api_key}"},

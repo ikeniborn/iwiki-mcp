@@ -44,8 +44,21 @@ Version `0.7.311` registers pgvector adapters once per physical PostgreSQL conne
 Repeated registration creates fresh adapter classes retained by psycopg's process-wide
 cache. Registering on every store checkout therefore accumulated memory during normal
 requests, even after Python garbage collection. A replacement connection registers its
-own adapters, and failed registration remains retryable. No database migration or
-allocator setting is required.
+own adapters, and failed registration remains retryable.
+
+Version `0.7.343` extends hosted memory-retention hygiene across the full request path:
+- `register_vector` caches generated pgvector dumper classes by `(type, oid)` so physical
+  connection recycling adds zero classes to `psycopg`'s global adapter map.
+- `PostgresStore` principal checks and `wiki_code_refresh_links` reuse the hosted
+  connection pool instead of opening unpooled connections per call.
+- Stateless Streamable HTTP requests terminate transports inside a shielded `finally`
+  block, preventing orphaned tasks and post-cancel execution on cancelled requests or
+  failed ASGI sends, while middleware drops parsed/raw request bodies before dispatch.
+- Engine inference endpoints share one bounded `httpx.Client` instead of constructing
+  per-call TLS contexts on worker threads.
+- Heavy code-graph activations (`wiki_code_publish_finalize`, `wiki_code_refresh_links`)
+  are serialized (`CapacityLimiter(1)`), and the container sets `MALLOC_ARENA_MAX=2`
+  alongside fail-soft glibc `malloc_trim(0)` after heavy hosted operations.
 
 Deploy the corrected image with the normal service restart and verify health, search,
 and writes. Compare RSS over repeated requests and the following day. Restarting the

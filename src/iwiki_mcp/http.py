@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections import deque
 from dataclasses import dataclass, field, replace
 from threading import Lock
 import time
@@ -14,6 +15,8 @@ from uuid import uuid4
 import anyio
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
+from mcp.server.streamable_http import StreamableHTTPServerTransport
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 import psycopg
 from psycopg.conninfo import make_conninfo
@@ -22,6 +25,7 @@ from starlette.responses import JSONResponse
 import uvicorn
 
 from . import admin, base
+from .engine import http_client as engine_http_client
 from .engine.config import Config
 from .engine.embed import probe_embedding_endpoint
 from .postgres import publication_roles
@@ -86,6 +90,59 @@ _SESSION_IDLE_SECONDS = 86400.0
 _SESSION_MAX_ENTRIES = 1000
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
+
+
+class ShieldedStatelessSessionManager(StreamableHTTPSessionManager):
+    """Terminate stateless transports even on cancellation or ASGI send errors.
+
+    mcp's stock StreamableHTTPSessionManager._handle_stateless_request calls
+    `await http_transport.terminate()` outside a `try/finally`, so a cancelled
+    request or failed send leaves `run_stateless_server` and its streams/payloads
+    pinned forever in `self._task_group` and lets queued tools run after cancel.
+    """
+
+    async def _handle_stateless_request(self, scope, receive, send) -> None:
+        http_transport = StreamableHTTPServerTransport(
+            mcp_session_id=None,
+            is_json_response_enabled=self.json_response,
+            event_store=None,
+            security_settings=self.security_settings,
+        )
+
+        server_done = anyio.Event()
+
+        async def run_stateless_server(
+            *, task_status=anyio.TASK_STATUS_IGNORED
+        ) -> None:
+            try:
+                async with http_transport.connect() as streams:
+                    read_stream, write_stream = streams
+                    task_status.started()
+                    try:
+                        await self.app.run(
+                            read_stream,
+                            write_stream,
+                            self.app.create_initialization_options(),
+                            stateless=True,
+                        )
+                    except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                        pass
+                    except Exception:  # pragma: no cover
+                        logger.exception("Stateless session crashed")
+            finally:
+                server_done.set()
+
+        assert self._task_group is not None
+        await self._task_group.start(run_stateless_server)
+        try:
+            await http_transport.handle_request(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await http_transport.terminate()
+                # Wait for any in-flight tool thread before middleware exits
+                # `state.request_lock()` and resets effective session bindings.
+                await server_done.wait()
 
 
 @dataclass(frozen=True)
@@ -694,13 +751,31 @@ class AuthenticatedMCPMiddleware:
                             can_create_domain=context.can_create_domain,
                         )
                         return
-                    iterator = iter(messages)
+                    init_editing_agent: Any = _UNSET
+                    if (
+                        isinstance(request_json, dict)
+                        and request_json.get("method") == "initialize"
+                    ):
+                        params = request_json.get("params")
+                        info = (
+                            params.get("clientInfo")
+                            if isinstance(params, dict)
+                            else None
+                        )
+                        if isinstance(info, dict):
+                            init_editing_agent = server.provenance.client_agent(
+                                info.get("name"), info.get("version")
+                            )
+                    # Drop the parsed body before dispatch so large tool payloads
+                    # are not retained by middleware/closure frames during calls.
+                    request_json = None
+                    pending_messages = deque(messages)
+                    messages = None
 
                     async def replay_receive():
-                        try:
-                            return next(iterator)
-                        except StopIteration:
-                            return await receive()
+                        if pending_messages:
+                            return pending_messages.popleft()
+                        return await receive()
 
                     auth_token = server._AUTH_CONTEXT.set(effective_context)
                     binding_token = server._SESSION_BINDING.set(state)
@@ -733,15 +808,8 @@ class AuthenticatedMCPMiddleware:
                                         )
                                     )
                                     message = dict(message, headers=headers)
-                                if (isinstance(request_json, dict)
-                                        and request_json.get("method") == "initialize"):
-                                    params = request_json.get("params")
-                                    info = (params.get("clientInfo")
-                                            if isinstance(params, dict) else None)
-                                    if isinstance(info, dict):
-                                        state.editing_agent = server.provenance.client_agent(
-                                            info.get("name"), info.get("version")
-                                        )
+                                if init_editing_agent is not _UNSET:
+                                    state.editing_agent = init_editing_agent
                                 self.sessions.store(target_session, context, state)
                         await send(message)
 
@@ -785,6 +853,7 @@ class HostedRuntime:
         from . import server
 
         server._clear_hosted_runtime(self.pool)
+        engine_http_client.close_shared_client()
         self.publication_pool.close()
         self.pool.close()
         self._closed = True
@@ -861,6 +930,7 @@ def prepare_runtime(
             maintenance_dsn=dsn,
             maintenance_options=options,
         )
+        server.mcp._session_manager = None
         server.mcp.settings.json_response = True
         server.mcp.settings.stateless_http = True
         server.mcp.settings.transport_security = TransportSecuritySettings(

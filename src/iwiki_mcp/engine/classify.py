@@ -5,7 +5,7 @@ warning — classification must never fail a write.
 """
 from __future__ import annotations
 import json
-import httpx
+from . import http_client
 from .config import Config
 from . import frontmatter as fm
 
@@ -38,7 +38,7 @@ def _chat(cfg: Config, prompt: str) -> str:
                "messages": [{"role": "user", "content": prompt}],
                "temperature": 0}
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
-    resp = httpx.post(url, json=payload, headers=headers, timeout=_TIMEOUT)
+    resp = http_client.post(url, json=payload, headers=headers, timeout=_TIMEOUT)
     resp.raise_for_status()
     return resp.json()["choices"][0]["message"]["content"]
 
